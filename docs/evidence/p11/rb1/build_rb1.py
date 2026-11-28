@@ -32,6 +32,8 @@ SETTINGS = "turnstone/core/settings_registry.py"
 PROVIDERS = "turnstone/core/providers/__init__.py"
 SERVER = "turnstone/server.py"
 RETRY = "turnstone/core/providers/_retry_scope.py"
+COMPLETION = 'turnstone/core/completion_recovery.py'
+SESSION = 'turnstone/core/session.py'
 
 # The deployed OpenAI returns, replaced to thread **retry_kwargs through.
 OPENAI_OLD = (
@@ -49,6 +51,24 @@ OPENAI_NEW = (
     "            )\n"
     "        return OpenAI(api_key=openai_key, http_client=http_client, **retry_kwargs)\n"
 )
+
+# Generated from the deployed base slot and the verified staged slot, so that a
+# rebuild reproduces the delivered bytes exactly. Do not hand-edit: the two
+# ladders below are the R-B1 pacing fix itself and their text is pinned by the
+# slot manifest.
+PACING_EDITS = [
+    ('turnstone/core/completion_recovery.py', "before", '@dataclass\nclass CompletionRecovery:',
+     ("insert", "completion_recovery_pacing.insert")),
+    ('turnstone/core/session.py', "replace", '    MAX_COMPLETION_REISSUES,\n', ("raw", '    MAX_COMPLETION_REISSUES,\n    RETRY_AFTER_MAX_SECONDS,\n')),
+    ('turnstone/core/session.py', "replace", '    local_model_call,\n', ("raw", '    local_model_call,\n    retry_after_delay,\n')),
+    ('turnstone/core/session.py', "replace", '                last_err = e\n                delay = self._RETRY_BASE_DELAY * (2**attempt)\n',
+     ("raw", '                advertised = retry_after_delay(e)\n                if advertised is not None and advertised > RETRY_AFTER_MAX_SECONDS:\n                    # The upstream named a wait this ladder cannot honour inside one turn.\n                    # Retrying sooner would spend a request it just refused and still fail,\n                    # so the turn ends here; the error keeps its own interval for the caller\n                    # to pace against rather than being shortened into a busy loop.\n                    raise\n                delay = (\n                    advertised\n                    if advertised is not None\n                    else self._RETRY_BASE_DELAY * (2**attempt)\n                )\n')),
+    ('turnstone/core/session.py', "replace", '                    terminal = not recovery.consume_reissue(\n                        e,\n                        retryable=lane_error_is_retryable(serving_lane, e),\n                    )\n',
+     ("raw", '                    advertised = retry_after_delay(e)\n                    # A named interval the turn cannot afford is terminal, not something to\n                    # shorten: the block below finalizes exactly as any other terminal death.\n                    terminal = advertised is not None and advertised > RETRY_AFTER_MAX_SECONDS\n                    if not terminal:\n                        terminal = not recovery.consume_reissue(\n                            e,\n                            retryable=lane_error_is_retryable(serving_lane, e),\n                        )\n')),
+    ('turnstone/core/session.py', "replace", '                    delay = self._RETRY_BASE_DELAY * (2 ** (recovery.reissues - 1))\n',
+     ("raw", '                    delay = (\n                        advertised\n                        if advertised is not None\n                        else self._RETRY_BASE_DELAY * (2 ** (recovery.reissues - 1))\n                    )\n')),
+]
+PATCHED = [SETTINGS, PROVIDERS, SERVER, RETRY, COMPLETION, SESSION]
 
 # (relative file, kind, anchor, payload-or-replacement)
 EDITS = [
@@ -75,7 +95,7 @@ EDITS = [
     (SERVER, "after",
      "    config_store.reload()  # symmetry with internal_model_reload's cs.reload()\n",
      ("insert_before_next_blank",)),
-]
+] + PACING_EDITS
 
 RELOAD_APPLY = (
     "        # Retry scope is a construction-time property of the SDK client, so a\n"
@@ -168,7 +188,7 @@ def finalize(out, base):
         "manifest_files": len(rows),
         "patched_files": {
             rel: hashlib.sha256((out / rel).read_bytes()).hexdigest()
-            for rel in (SETTINGS, PROVIDERS, SERVER, RETRY)
+            for rel in PATCHED
         },
         "identity_digest": None,
         "identity_digest_note": (
@@ -236,9 +256,9 @@ def build_into(out, base, base_hash):
     for rel, before, after in report:
         print(f"  {rel:44s} {before[:16]} -> {after[:16]}")
 
-    for rel in (SETTINGS, PROVIDERS, SERVER, RETRY):
+    for rel in PATCHED:
         py_compile.compile(str(out / rel), doraise=True)
-    print("syntax: 4/4 compile")
+    print(f"syntax: {len(PATCHED)}/{len(PATCHED)} compile")
 
     missing = verify_backward(out)
     if missing:
@@ -255,7 +275,7 @@ def build_into(out, base, base_hash):
 
     # Manifest.
     lines = [f"slot  {out.name}", f"base  {base.name}", f"base patch-note {base_hash}", ""]
-    for rel in (SETTINGS, PROVIDERS, SERVER, RETRY):
+    for rel in PATCHED:
         lines.append(f"{sha256(out/rel)}  {rel}")
     (out / "RB1-MANIFEST.txt").write_text("\n".join(lines) + "\n")
     print("\nmanifest\n" + "\n".join(lines))

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Stub journalctl. CHATTER=n makes it emit n `sdk_retry_suppressed` lines, which is
+# the one condition --apply must refuse on (the setting must still be absent).
+set -u
+n=${SB_CHATTER:-0}
+i=0
+while [ "$i" -lt "$n" ]; do echo "x sdk_retry_suppressed_origins=y"; i=$((i+1)); done
+exit 0

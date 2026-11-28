@@ -11,7 +11,7 @@ copied by an operator, not run by the agent.
 
 | Row | Item | Type | Reversible by | Status |
 |---|---|---|---|---|
-| **R-A1** | Register `st-google` (3 keys + restart) | additive config | remove the same 3 keys + restart | proposed |
+| **R-A1** | Register `st-google` (3 keys + restart) | additive config | remove the same 3 keys + restart | **executed, verified** — see A.8 |
 | **R-B1** | Turnstone runtime overlay (5 servers, 2 base slots) | code | `rb1-runtime.sh --rollback`, restart | **staged + verified**, awaiting authorisation |
 | **R-B2** | Switchyard binary deploy `3e97812` | binary swap | `rollback 20261128T200050Z-0222872abcaecff1-02587e3e` | proposed |
 | **R-B3** | Turnstone setting `model.sdk_retry_suppressed_origins` | one setting + reload | clear setting + reload | proposed, blocked on R-B1+R-B2 |
@@ -152,6 +152,94 @@ or restore the backup file and restart. Either path restores the sha256 above.
 
 Live remains disabled (`ST_GOOGLE_ENABLE_LIVE` unset; `registerRealtimeVoiceProvider` not
 reached). No new provider beyond the one Stephen-keyed Google adapter. No privacy change.
+
+## A.8 Execution record — R-A1 (2026-11-28T22:45Z → 22:57Z)
+
+Applied exactly as A.5 describes: `config.get` → `config.patch {raw, baseHash, replacePaths}`
+on the three keys → hot reload → restart. Nothing else was written.
+
+| Item | Value |
+|---|---|
+| pre-change config sha256 | `d39ee797b8cfcc02…` |
+| pre-change gateway hash | `hmac-sha256:v1:yW_r1jeAyEVdjAZJIZKwqLthPhovWSekjbyDbT8vSDg` |
+| patch id | `a76f15cb-c7bf-4cdb-b788-8f7228c1203c` |
+| post-change gateway hash | `hmac-sha256:v1:jTUkTNLD4AZwZgwBsB5aoL4zUHQqOn1cpjl6og0ay1Q` |
+| backup | `/home/stephen/.openclaw/openclaw.json.pre-ra1-20261128T224521Z` |
+| structural diff | **3 differences only** — `plugins.entries.st-google` added, `plugins.allow` += `st-google`, `plugins.load.paths` += the plugin dir |
+
+The backup lives under `/home/stephen/.openclaw/`, not the root-owned
+`/var/lib/openclaw-reliability-20261129/` path predicted in A.5, because the write was made by
+the gateway through its own client on loopback rather than by a root-installed file. It was
+taken on the same channel immediately before the patch and is owned `stephen` (the gateway's
+own user), which is the identity that must be able to restore it.
+
+### Two defects found at first load, fixed, re-verified
+
+**1. `contracts.tools` was not declared — the agent tool silently vanished.**
+
+```
+[plugins] plugin must declare contracts.tools before registering agent tools
+        (plugin=st-google, source=/home/stephen/.openclaw/plugins/st-google/index.js)
+```
+
+The manifest declared `mediaUnderstandingProviders` and `musicGenerationProviders` but not
+`tools`. OpenClaw 2026.10.7 checks the declaration before admitting the factory
+(`registry-BwDJiK-z.mjs:2712`), reports a **log line only**, and still lists the plugin as
+loaded — so the plugin passed every load-level check while one of its three capabilities did
+not exist.
+
+**2. The entry's own `contracts` block was inert — the decoy that produced defect 1.**
+
+`definePluginEntry()` destructures a fixed key set
+(`id, name, description, kind, configSchema, reload, nodeHostCommands, securityAuditCollectors,
+register`) and **silently drops** everything else, including `contracts`. The host authorises
+registrations from the manifest alone. `index.js` carried a `contracts` object that was never
+read: it read as the declaration, the manifest was copied from it minus `tools`, and only the
+manifest was enforced.
+
+Fix: `contracts.tools: ["google_spatial_reason"]` in `openclaw.plugin.json`; the inert block in
+`index.js` removed and replaced with a comment naming the manifest as the only authority.
+
+### Verification after the fix
+
+| Check | Result |
+|---|---|
+| `test/contract.mjs` (real `openclaw/plugin-sdk`, node v24.22.1) | 0 problems — 1 media provider, 1 music provider, 1 tool `google_spatial_reason`, Live not registered |
+| negative control M1: manifest with `contracts.tools` removed | exit 1 — `tool google_spatial_reason registers but contracts.tools does not declare it` **and** `contracts.tools declares 0 name(s), register() has 1 tool(s)` |
+| `node --test test/policy.test.mjs` | 22/22 pass |
+| `openclaw plugins list --json` → st-google | `status: loaded`; `contracts.tools: ["google_spatial_reason"]`; **`toolNames: ["google_spatial_reason"]`** (populated only after the declaration check passes and the factory is admitted) |
+| journal since boot | **0** registration errors / `must declare` / plugin failures |
+| `openclaw capability audio providers` | `switchyard-stephen` — `available: true`, `defaultModels.audio = stephen-gemini-transcribe` |
+| gateway | `active`, MainPID `455293`, `2026-11-28 22:57:16 UTC`, 10 plugins |
+
+The music provider is registered from the same declared contract and produced no error, but the
+CLI exposes no music-provider listing, so its registration is evidenced by the load (no error)
+rather than by a positive surface.
+
+### Artifact identity as deployed
+
+```
+23cc2c2aa90f7cba5625726e919720a32b5d96758d64e45f28ff2d4c5b32b455  index.js
+e73949477022944b0f6f73fcc1fcbb5ee7157f65dbdb29a865e1c6f8488c9b1b  openclaw.plugin.json
+91587fdf41248dcd1c2b1f3551277d7c7ddd5b25cb15d379c7c70674d6070b4f  test/contract.mjs
+7c5b4850da6674fbb973a916c9ed316a59a321c895dda8b43701bbd0192daa61  test/policy.test.mjs
+a1102a95d2bea193a4791e15208f00ce705d42ec79a5711a09d65b8683191fc0  lib/common.js
+5aeb86380596fc65f4147880a41ed5e6173baad2565826070913d2610f8e7eef  lib/live.js
+52e9308e15290be702578960d451112db020a3b5f17e69af55ad3bcfeee0ab98  lib/music.js
+65e0f4d0af5e077644aeaf0cce8c8998ce112fbce6c5345d02669fc4e0379d72  lib/policy.js
+8618ad63b55c814dadfa56a6c98b8995fe3c3868cb6cad3184c984fbbff8d990  lib/robotics.js
+5b4ac6250f87381a798872619063224e57b26f552b1aa7685952e6568b4fa54e  lib/transcription.js
+```
+
+### What is still unmeasured
+
+A.6 items 2–6 are **not** executed: confirming the other plugins' tools still list, which
+provider serves an audio attachment (the selection is the host's, `tools.media` is `{}`),
+`google_spatial_reason` on an in-workspace PNG and its refusal outside the workspace, a 30 s
+music request and the refusal of 300 s, and TTS/ComfyNinja/`ST_Embed` non-regression. Each
+requires real agent turns and therefore inference; they are the next verification step, not a
+claim already made.
+
 
 ---
 

@@ -291,3 +291,34 @@ relocate instances outside the change. `--check` has been run (stage ok, plan pr
 state correctly "not yet on the R-B1 slots"). `--apply` has not: it needs root and is R-B1.
 
 Artifact: `docs/evidence/p11/rb1/` (`build_rb1.py`, `probe.py`, `rb1-runtime.sh`, payloads).
+
+## R-A1 - executed on openclaw-vm, 2026-11-28T22:45:21Z
+
+`st-google` registered by `config.patch` on three keys (`plugins.load.paths`, `plugins.entries`,
+`plugins.allow`) with the gateway hash as precondition; backup
+`/home/stephen/.openclaw/openclaw.json.pre-ra1-20261128T224521Z` (pre-change sha `d39ee797…`);
+patch id `a76f15cb-c7bf-4cdb-b788-8f7228c1203c`; structural diff exactly three keys.
+
+The first load failed one gate and exposed a second defect behind it:
+
+1. `plugin must declare contracts.tools before registering agent tools` - the manifest declared
+   the two provider contracts and not `tools`. OpenClaw reports this as a **log line only** and
+   still lists the plugin as loaded, so the agent tool was absent while the plugin looked healthy.
+2. `definePluginEntry()` drops a `contracts` key on the entry (it destructures a fixed key set),
+   so the copy in `index.js` was never read. That inert copy is what the manifest was derived
+   from, minus `tools`. The manifest is the only authority.
+
+Fixed in the manifest (`contracts.tools: ["google_spatial_reason"]`) and by deleting the inert
+block from `index.js` with a comment naming the manifest. `test/contract.mjs` now cross-checks
+every registration against the manifest declarations; a mutant that removes `contracts.tools`
+is caught by two independent assertions. Policy suite 22/22.
+
+Post-fix, after restart: `plugins list --json` → `status: loaded`,
+`toolNames: ["google_spatial_reason"]`; `capability audio providers` lists `switchyard-stephen`
+as `available: true`; zero registration errors in the journal; gateway `active`, MainPID
+`455293`, `22:57:16Z`.
+
+A.6 items 2-6 (audio selection, in/out-of-workspace tool calls, 30 s music and the 300 s
+refusal, TTS/ComfyNinja/embedding non-regression) are **not** executed - they need agent turns,
+i.e. inference. R-A1 is registered and its registration is proven; its behaviour is not yet
+measured.

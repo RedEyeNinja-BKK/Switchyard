@@ -531,6 +531,69 @@ def scenario_i_tool_replay():
               "gap=%.2fs" % round(second["t"] - first["t"], 2))
 
 
+
+def scenario_k_sdk_streaming():
+    """The real SDK streams through Switchyard, and reads the wait off a refused stream."""
+    import openai
+
+    client = turnstone_client()
+    stub_reset([{"status": 200, "sse": True}])
+    stream = client.chat.completions.create(
+        model="rd-route", messages=[{"role": "user", "content": "hi"}],
+        stream=True, max_tokens=32)
+    text = "".join(
+        (chunk.choices[0].delta.content or "") for chunk in stream if chunk.choices)
+    grade("K1 SDK streams the answer through Switchyard", text == "stub ok", "text=%r" % text)
+    calls = stub_log()
+    grade("K2 one outbound for the stream", len(calls) == 1, "stub hits=%d" % len(calls))
+
+    stub_reset([{"status": 429, "retry_after": "6", "code": "rate_limit_exceeded",
+                 "message": "stream throttled"}])
+    header = None
+    try:
+        client.chat.completions.create(
+            model="rd-route", messages=[{"role": "user", "content": "hi"}],
+            stream=True, max_tokens=32)
+    except openai.RateLimitError as exc:
+        header = exc.response.headers.get("retry-after")
+    grade("K3 a refused stream still carries the interval", header == "6",
+          "retry-after=%r" % header)
+    grade("K4 no SDK retry on the refused stream", len(stub_log()) == 1,
+          "stub hits=%d" % len(stub_log()))
+
+
+def scenario_l_sdk_tool_replay():
+    """The SDK's tool turn is replayed byte for byte through Switchyard's retry."""
+    client = turnstone_client()
+    stub_reset([{"status": 429, "retry_after": "2", "code": "rate_limit_exceeded",
+                 "message": "retry after a tool turn"},
+                {"status": 200}])
+    response = client.chat.completions.create(
+        model="re-route",
+        messages=[
+            {"role": "user", "content": "what is the weather in Bangkok?"},
+            {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "call_sdk1", "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\":\"Bangkok\"}"}}]},
+            {"role": "tool", "tool_call_id": "call_sdk1", "content": "31 C, humid"},
+        ],
+        tools=[{"type": "function", "function": {
+            "name": "get_weather", "parameters": {"type": "object", "properties": {}}}}],
+        max_tokens=32,
+    )
+    calls = [c for c in stub_log() if c["path"].startswith("/v1/chat")]
+    grade("L1 SDK tool turn served after the retry",
+          response.choices[0].message.content == "stub ok", "reply=%r" % response.choices[0].message.content)
+    grade("L2 two attempts", len(calls) == 2, "stub hits=%d" % len(calls))
+    if len(calls) == 2:
+        grade("L3 SDK replay is byte-identical", calls[0]["sha256"] == calls[1]["sha256"],
+              "digests %s vs %s" % (calls[0]["sha256"][:12], calls[1]["sha256"][:12]))
+        grade("L4 SDK tool call not duplicated",
+              calls[0]["shape"]["tool_ids"] == calls[1]["shape"]["tool_ids"] ==
+              ["call_sdk1", "tool:call_sdk1"],
+              "tool_ids=%r" % (calls[1]["shape"]["tool_ids"],))
+
+
 def main():
     ok, body = start()
     if not ok:
@@ -548,6 +611,8 @@ def main():
         scenario_g_streaming()
         scenario_h_cancellation()
         scenario_i_tool_replay()
+        scenario_k_sdk_streaming()
+        scenario_l_sdk_tool_replay()
     finally:
         stop()
     passed = sum(1 for _, ok, _ in RESULTS if ok)

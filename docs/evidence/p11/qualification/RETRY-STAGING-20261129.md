@@ -38,8 +38,8 @@ recovery time is unknown.
 
 | run | binary | checks | result |
 | --- | --- | --- | --- |
-| round 2, fixed | `f403ef48…` (debug, this tree) | 40 | **40/40** |
-| round 2, pre-fix | `e4784cc9…` (mutant rebuilt and preserved at `/var/tmp/sy-prefix-20261129`) | 40 | 38/40 — exactly `A4` and `G2` fail |
+| round 2, fixed | `f403ef48…` (debug, this tree) | 40 | **40/40** (48/48 after round 2b) |
+| round 2, pre-fix | `e4784cc9…` (mutant rebuilt and preserved at `/var/tmp/sy-prefix-20261129`) | 40 | 38/40 — exactly `A4` and `G2` fail (45/48 with `K3` added in 2b) |
 
 The pre-fix run is the negative control: the two assertions that name forwarding are the
 only ones that move, so they discriminate the defect rather than the environment.
@@ -99,3 +99,49 @@ Binary identities: fixed `f403ef4875ac3b943e8208edb9efcfc5beeb06811ffac7488a70d4
 - Cancellation is proven for a disconnect during the wait and for a Stop in the Turnstone
   session; a disconnect during the provider call itself is covered by the existing stream
   cancellation path, not re-measured here.
+
+## Round 2b - the same contract driven by the SDK, and both protocol arms
+
+The first round-2 run stopped at the HTTP wire. The retry contract is only real if the
+client Turnstone actually builds inherits it, so two scenarios now drive the stock OpenAI
+SDK through Switchyard:
+
+- **K - SDK streaming**: `chat.completions.create(stream=True)` assembles `stub ok` from the
+  SSE frames in one outbound attempt (`K1`, `K2`), and a refused stream still raises
+  `RateLimitError` whose response carries `retry-after: 6` without the SDK re-issuing the
+  request (`K3`, `K4`).
+- **L - SDK tool replay**: a tool-carrying turn is refused once with `retry_after: 2` and
+  then served; the two outbound bodies are byte-identical, the tool call id is not
+  duplicated and the tool definition still accompanies the replay (`L1`-`L4`).
+
+Totals: **48/48** on the fixed build (`run-20261129i.log`, `results-fixed.json`), and
+**45/48** on the pre-fix control (`run-prefix-20261129b.log`, `results-prefix.json`) with
+exactly `A4`, `G2` and `K3` failing - the three assertions that name forwarding.
+
+SDK retry suppression is now complete across both protocol arms. `create_client` set
+`max_retries=0` for the OpenAI family only; the Anthropic arm still let its SDK retry
+beneath the ladder. Both arms now suppress it, and
+`tests/test_switchyard_sdk_retry.py` asserts it **through the factory** for the routed and
+direct shape of each protocol - the previous test constructed `OpenAI(max_retries=0)`
+itself, so it could not have failed if the factory regressed. Mutation proof
+(`mutate_sdk_suppression.py`): removing either arm's suppression fails exactly that arm's
+two cases (KILLED twice; restored suite 5 passed).
+
+Turnstone regression sweep for the touched surfaces: `test_switchyard_sdk_retry`,
+`test_retry_after_pacing`, `test_retry_after_cancellation`, `test_midstream_retry`,
+`test_cancel` → **204 passed**.
+
+Artefact hashes updated in this round:
+
+```
+e8893058c881ad1b4e375f64589e903567aab42138a8de061fb56eaa519e3fd2  harness.py
+a8d0be73244d79483a844828ac037bd1ffe64171bea0dd10882b32f98fa2d4df  results-fixed.json
+6bda84f84cac7fbe39e3bfd9b5b485f5c92a03bde18d4a1972249af9fee6a369  results-prefix.json
+a13a39646beb99d1864d80dbd6d7d67d6c7415abbe245feb9dae0d5c499d7808  run-20261129i.log
+8c5522cf5659cb622f07644a0471edff590f328cc74dc32e785537aba51d48df  run-prefix-20261129b.log
+ef53da4a18ea3dc8aa648c9b58a79aba8ebc34ab1c2584e6bf35523decc45849  mutate_sdk_suppression.py
+24bdaf1ebf413a812f4d3fd69346a76f76589ff7775bd336f50becd7d9e17ca4  test_switchyard_sdk_retry.py
+```
+
+The earlier `results.json` name in the table above belongs to the first pre-fix run; the
+60-check count there is superseded by these totals, not contradicted by them.

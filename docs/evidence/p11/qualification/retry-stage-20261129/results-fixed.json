@@ -108,7 +108,7 @@
   {
    "name": "D5 the SDK itself does not sleep",
    "ok": true,
-   "detail": "elapsed=0.01s"
+   "detail": "elapsed=0.00s"
   },
   {
    "name": "F1 three advertised waits, each 2 s",
@@ -199,6 +199,46 @@
    "name": "I7 the retry waited the advertised 2 s",
    "ok": true,
    "detail": "gap=2.00s"
+  },
+  {
+   "name": "K1 SDK streams the answer through Switchyard",
+   "ok": true,
+   "detail": "text='stub ok'"
+  },
+  {
+   "name": "K2 one outbound for the stream",
+   "ok": true,
+   "detail": "stub hits=1"
+  },
+  {
+   "name": "K3 a refused stream still carries the interval",
+   "ok": true,
+   "detail": "retry-after='6'"
+  },
+  {
+   "name": "K4 no SDK retry on the refused stream",
+   "ok": true,
+   "detail": "stub hits=1"
+  },
+  {
+   "name": "L1 SDK tool turn served after the retry",
+   "ok": true,
+   "detail": "reply='stub ok'"
+  },
+  {
+   "name": "L2 two attempts",
+   "ok": true,
+   "detail": "stub hits=2"
+  },
+  {
+   "name": "L3 SDK replay is byte-identical",
+   "ok": true,
+   "detail": "digests a2ec2d595fdb vs a2ec2d595fdb"
+  },
+  {
+   "name": "L4 SDK tool call not duplicated",
+   "ok": true,
+   "detail": "tool_ids=['call_sdk1', 'tool:call_sdk1']"
   }
  ]
 }

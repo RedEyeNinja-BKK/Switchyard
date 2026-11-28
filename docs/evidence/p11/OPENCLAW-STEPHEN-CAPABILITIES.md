@@ -171,3 +171,41 @@ gateway".
 Successful calls: four TTS (one per capability, 2.5/3.1/3.8-lite/3.8) and two embeddings.
 The four Stephen speech targets declare `daily_request_limit = 10`, so this consumed one
 request of ten on each. No paid capacity was used and no other model was called.
+
+## 8. Adapter proof, 2026-11-29
+
+The media-model config path in §6 is a dead end: OpenClaw's `tools.media.models` resolves a
+chat-style provider, and a transcription capability is not one. The supported seam is a
+plugin that registers a *media-understanding provider*, which is what
+`st-google` now does alongside Lyria, spatial reasoning and (staged) Live.
+
+Plugin source: `integrations/openclaw-st-google/` in
+`agent-stack-private-development` (commit `1aa7ced`). Harness:
+`integrations/st-google-verify.mjs`.
+
+Run as `stephen` on the OpenClaw host against the live router, executing the plugin modules:
+
+| adapter | capability id | result | measurement |
+|---|---|---|---|
+| transcription | `stephen-gemini-transcribe` | OK | 249,672 B WAV → `"Open Claw Gateway TTS delivery test through Stephen Google Freelan."`, 3,755 ms |
+| music | `stephen-gemini-music-lyria-realtime` | OK | 8 s prompt → RIFF 48 kHz 2 ch 16-bit, 768,044 B data, 8,901 ms |
+| robotics | `stephen-gemini-robotics-er-2-spatial` | OK | `point` on a 2,805,773 B photo → 1 item, `{"point":[529,503],"label":"apple"}`, 16,077 ms |
+| Live | `stephen-gemini-live-3-8-flash` | dial only | WS open, `setup` accepted, `ready`, `connected`; no audio sent |
+
+Staged at `/home/stephen/.openclaw/plugins/st-google/`, not registered: no `openclaw.json`
+entry, no gateway restart. Registration is `register(api)` in the plugin's `index.js`; Live
+is gated behind `ST_GOOGLE_ENABLE_LIVE=1` because the host-side bridge obligations
+(barge-in ownership, playback marks, tool-result continuation, transcript snapshot mode)
+are unproven.
+
+**Not proven:** agent-level invocation. That requires the registration above, which is an
+activation and needs explicit authorization.
+
+## 9. Remaining Google lanes with no OpenClaw surface
+
+Six Live capabilities exist on the router (`2-5-flash-native-audio`, `3-5-transcribe`,
+`3-5-translate`, `3-8-flash`, `3-8-flash-extended-thinking`, `3-flash`) but OpenClaw's
+realtime-voice contract takes one provider per bridge family; one bridge covers all six by
+model id. The two embeddings twins have no OpenClaw consumer beyond the existing memory
+binding, which already uses `switchyard-vm/ST_Embed` - changing it would re-index every
+agent and is out of scope.

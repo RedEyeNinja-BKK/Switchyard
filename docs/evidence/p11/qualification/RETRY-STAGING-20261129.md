@@ -145,3 +145,103 @@ ef53da4a18ea3dc8aa648c9b58a79aba8ebc34ab1c2584e6bf35523decc45849  mutate_sdk_sup
 
 The earlier `results.json` name in the table above belongs to the first pre-fix run; the
 60-check count there is superseded by these totals, not contradicted by them.
+
+## Round 2c - autonomous recovery, a healthy sibling, and the suppression's real scope
+
+Round 2b drove the SDK by hand and let the harness do the waiting (`scenario_f` calls
+`time.sleep` on the interval it read). That proves the interval arrives and can be read;
+it does not prove Turnstone recovers on its own. Two scenario groups close that gap, and a
+third finding came out of running them.
+
+### M - the ladder, not the harness, does the waiting
+
+`scenario_m_autonomous_recovery` hands a real `ChatSession` a real SDK client pointed at the
+staged server and calls `send()` **once**. The stub refuses twice with `Retry-After: 2` and
+then streams a success. Nothing in the harness sleeps: `time.sleep` is instrumented so a call
+made from this file would be recorded, and `ChatSession._backoff_or_cancelled` is wrapped so
+the delay the session's own cancel-aware wait asks for is recorded too (the ladder does not
+use `time.sleep`, so wall-clock alone could not distinguish it from an SDK retry).
+
+| check | result |
+| --- | --- |
+| M1 the turn completed | PASS `completed` |
+| M2 the ladder re-issued twice on its own | PASS 3 stub hits |
+| M3 every gap is the advertised 2 s | PASS `gaps=[2.02, 2.02]` |
+| M4 the answer was served after the waits | PASS `stub ok` |
+| M5 the harness itself never slept | PASS `harness sleeps=[]` |
+| M6 the ladder asked for exactly the advertised waits | PASS `ladder waits=[2.0, 2.0] wall=4.10s` |
+
+### N - a refused leg does not park the route
+
+`scenario_n_healthy_sibling` puts one target behind another (`rn-route`: `target = "tm"`,
+`candidates = ["tn"]`). The first leg answers `429` with `Retry-After: 30`; the caller must be
+served by the sibling immediately rather than waiting on the refused leg's interval.
+
+| check | result |
+| --- | --- |
+| N1 the sibling served the request | PASS `200`, `model: tn` |
+| N2 two attempts: the refused leg then the sibling | PASS 2 stub hits |
+| N3 nothing slept the refused leg's 30 s | PASS `elapsed=0.01s` |
+| N4 the served answer carries no interval | PASS `retry-after=None` |
+
+### The suppression's scope, found by running M
+
+The first round-2c run failed D2-D5 and F: the SDK client Turnstone builds for the staged
+server re-issued beneath the ladder (`stub hits=2`, `elapsed=60.02s`). The cause is the
+Turnstone-side correction shipped alongside this round:
+
+`958af94` built **every** SDK client with `max_retries = 0`. That is only correct for a
+router that states its own interval on Turnstone's behalf; it also disabled the vendor's
+retry default for a direct `api.openai.com`, `api.anthropic.com`, a local vLLM or an
+OpenRouter endpoint, which is outside the retry contract. Suppression is now a declaration
+of router origins (`model.sdk_retry_suppressed_origins`, compared on scheme/host/port), read
+by both protocol arms and applied at boot and after every settings re-read.
+
+The harness therefore reproduces the deployment's declaration
+(`_retry_scope.configure("http://127.0.0.1:%d" % SRV_PORT)`) in `turnstone_client()`. The
+D2-D5/F failure above is that change working as designed: with nothing declared the SDK keeps
+its own retries. It also makes the whole set discriminate - a deployment that forgets to
+declare its router would show extra outbound attempts here.
+
+Turnstone-side evidence for the scope change (tree `/var/tmp/audit-v194/privdev/workspace/turnstone`,
+commit `f6923ac`): 23 cases in `tests/test_switchyard_sdk_retry.py`, 4 wiring cases in
+`tests/test_sdk_retry_scope_wiring.py`, 11/11 mutants killed, and 1365 related tests green
+(providers, settings, retry pacing/cancellation, model registry).
+
+### Totals, and the negative control
+
+| run | binary | checks | result |
+| --- | --- | --- | --- |
+| round 2c, fixed | `f403ef48...` | 58 | **58/58** (`results-round2c.json`, `run-20261129k.log`) |
+| round 2c, pre-fix | `e4784cc9...` | 58 | **53/58** (`results-prefix-round2c.json`, `run-prefix-20261129c.log`) |
+
+The control fails exactly the five assertions that name forwarding: `A4`, `G2`, `K3` on the
+wire, and now `M3`, `M6` on the client ladder - where the missing header is replaced by the
+ladder's own exponential backoff (`ladder waits=[1.0, 2.0]`, `gaps=[1.02, 2.02]`). Every
+other check, including all of N, is invariant, so the set discriminates the defect rather
+than the environment.
+
+### What round 2c still does not prove
+
+- The stub is still a scripted local upstream; no provider was contacted and no production
+  runtime was activated. `Retry-After` is the only interval spelling exercised.
+- M drives the creation ladder through the `openai_chat` wire; the `anthropic` arm's pacing
+  is proven by the same shared code path and by its unit tests, not over HTTP here.
+- N proves the sibling is reachable while the first leg is refused; it does not measure what
+  Switchyard does with the refused leg's cooldown after the request ends.
+
+### Round 2c artefacts (sha256, this directory)
+
+```
+b1d36280c88d4bda43914524f1aeb6b406cf366766876eca99802a0f4976b752  retry-stage-20261129/harness.py
+15dd62a584621cf284b95716ca0168b84c00021a698d04cad7e09c53f49b5ee7  retry-stage-20261129/stub_scripted.py
+ef867de327dddf1013c2d0801932f2a6a832117d3c71943baa2abfc99814255a  retry-stage-20261129/results-round2c.json
+2e77d66c0587f208201c1200bc6ed70e6bbb8fa655e73c0f1c268bc21294471b  retry-stage-20261129/results-prefix-round2c.json
+16d880de9e0907bf5ea1a6994a429c9487a24ebaabf842ebb21b306bd52077a2  retry-stage-20261129/test_switchyard_sdk_retry.py
+2711e16a8c60630be194e277d0a301695ece2d22f44ff2bbc3268f2ec46672a7  retry-stage-20261129/test_sdk_retry_scope_wiring.py
+9b4b48998df025a2b83b767d39cc461a42636735b449e1fa44f069260c422f83  retry-stage-20261129/_retry_scope.py
+```
+
+Host-side run logs (gitignored, kept beside the run): `run-20261129k.log` (fixed) and
+`run-prefix-20261129c.log` (pre-fix control), in `/var/tmp/retry-stage-20261129/`.
+

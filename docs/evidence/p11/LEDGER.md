@@ -132,3 +132,53 @@ Turnstone side: SDK retry suppression is complete across both protocol arms (`95
 ### Blockers recorded, not bypassed
 
 The Turnstone model registry could not be read or written from this host: nodes 8082-8085 answer 401, node 8081 answers `000`, and the self-admin launcher refuses (`sudo: a password is required`). No credential was sought or borrowed; registry reconciliation remains open and is stated as unknown, not as current.
+
+### Retry contract, round 2c - the client ladder itself, and the scope it needs (source only)
+
+Round 2b drove the SDK. Round 2c drives `ChatSession` itself and asks the two questions the
+contract exists to answer:
+
+| Run | Binary | Checks | Failing checks |
+|---|---|---|---|
+| Fixed | `f403ef48…` | **58/58** | - |
+| Pre-fix control | `e4784cc9…` | **53/58** | `A4`, `G2`, `K3`, `M3`, `M6` |
+
+Group **M** is one real `ChatSession.send()`, with the harness instrumented so it sleeps zero
+times: the ladder waits `[2.0, 2.0]` and the gaps between stub hits are `[2.02, 2.02]`, i.e.
+the wire's interval, not exponential backoff (`[1.0, 2.0]` on the control). Group **N** puts a
+healthy sibling behind a leg that refuses with a 30 s interval: the answer is served in
+0.01 s and the success carries no interval, so the refusal does not leak into the good path.
+
+The harness has to declare the staged server's origin (`_retry_scope.configure(...)`). That is
+not a workaround: it is the scope below behaving as designed, and a deployment that forgets
+its declaration shows up there as extra outbound attempts.
+
+Turnstone side, `f6923ac`: suppression is a declaration of router **origins**
+(`model.sdk_retry_suppressed_origins`), read by one condition shared by the OpenAI and
+Anthropic arms and applied at boot and after the registry reload. The earlier global
+`max_retries = 0` was withdrawn because it also removed the vendor default from direct
+`api.openai.com`, `api.anthropic.com`, local vLLM and OpenRouter lanes - it broke D4/D5 in the
+staging harness (2 stub hits, 60.02 s) when applied to every client. An empty declaration is
+the pre-change behaviour; an unparseable entry declares nothing rather than widening.
+11/11 mutants killed; 1,365 related tests green.
+
+### OpenClaw: what Stephen's Switchyard capabilities actually reach (2026-11-29)
+
+Real calls, Stephen's key, free tier. **6 of 15** capabilities are reachable: four TTS models
+(`openai/stephen-gemini-tts-{2.5,3.1,3.8}-flash`, `3.8-flash-lite`, wav 24 kHz) and two
+embeddings (`switchyard-vm/stephen-gemini-embedding[-2]`, 3072-dim). The model override is
+proven to be the selector by a 404 control that names the available set.
+
+Nine are blocked at the interface, not by quota: transcription (the `openai` audio path
+requires a key in the agent auth store regardless of per-entry `request.auth`, and the audio
+provider registry has no `switchyard-vm`), Live x6 (`talk.realtime.providers.<id>` exposes
+only `apiKey` - no base URL, so the WebSocket cannot be addressed), music and robotics (no
+published capability id, and the `mediaModels` contract does not match).
+
+Two `tools.media.models` patches were applied and validated, then fully reverted; the config is
+semantically identical to its pre-work backup. No plugin was activated. A placeholder API key
+was deliberately not written.
+
+Artefact: `docs/evidence/p11/OPENCLAW-STEPHEN-CAPABILITIES.md`. Operational detail worth
+keeping: capability **ids carry dots** while TOML **section headers carry dashes**, so deriving
+an id from a header is wrong for every version-bearing id.

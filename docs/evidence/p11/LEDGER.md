@@ -182,3 +182,39 @@ was deliberately not written.
 Artefact: `docs/evidence/p11/OPENCLAW-STEPHEN-CAPABILITIES.md`. Operational detail worth
 keeping: capability **ids carry dots** while TOML **section headers carry dashes**, so deriving
 an id from a header is wrong for every version-bearing id.
+
+### Three activation proposals presented together (2026-11-29, round 2f)
+
+Vision objective closed on the owner's retest. `ST_Route` untouched and re-verified Stephen-only:
+15 targets across `ST_Free` (12) + `ST_Paid` (3), zero operator-keyed members; 23 `ST_Route` calls
+since 2026-11-28 all resolved `child_route=ST_Free`, paid crossings 0. `ST_Paid` remains the
+intended escalation on Stephen's own OpenRouter key.
+
+Three proposals, none activated:
+
+1. **`st-google` registration** — three keys in `openclaw.json` (`plugins.load.paths`,
+   `plugins.entries`, `plugins.allow`); the allowlist is the real gate, so an `entries` entry alone
+   loads nothing. Adapters measured live before proposing: transcription 249,672 B WAV →
+   exact text in 3,755 ms; music 8 s → RIFF 48 kHz stereo 768,044 B in 8,901 ms; robotics
+   2,805,773 B photo → `{"point":[529,503],"label":"apple"}` in 16,077 ms; Live dials and reports
+   `connected=true` with no audio sent. Live stays unregistered behind `ST_GOOGLE_ENABLE_LIVE`
+   because the bridge obligations (barge-in, playback marks, tool-result continuation, transcript
+   snapshot) are unproven against a real call.
+2. **Two-step retry contract** — binary-only Switchyard deploy of `3e97812` / `f817a97e…` on the
+   unchanged manifest `02587e3e…`, then one Turnstone setting
+   `model.sdk_retry_suppressed_origins = https://switchyard-vm.tailc8ef7b.ts.net`. The 2×2 harness
+   fixes the ordering: candidate+declaration 40/40, candidate alone 34/40, deployed alone 34/40,
+   **deployed+declaration 29/40** — so the declaration must never land on the deployed binary.
+   The vision file `request_fit.rs` is byte-identical (`e4bf5b1c…3d0f2`) across both commits.
+3. **Token rotation** — remediation complete (15 worktrees scanned, no embedded userinfo, no
+   `pushurl`, metadata re-clean); rotation runbook written, revocation deliberately not performed.
+   It sits behind a verified replacement because revocation is terminal.
+
+**Rollback semantics re-read from the installed script and corrected:** `rollback [id]` *restores
+a stored release and restarts*, defaulting to **LAST-KNOWN-GOOD** (`20261126T061331Z-65757ec7…`),
+not to the predecessor. Reverting the retry deploy must therefore name
+`20261128T200050Z-0222872abcaecff1-02587e3e` explicitly; a bare `rollback` would overshoot by two
+releases and drop the vision fix. `promote` is what moves LAST-KNOWN-GOOD and must not be used.
+
+Artefacts: `docs/evidence/p11/ACTIVATION-PROPOSALS-20261129.md`,
+`docs/evidence/p11/TOKEN-ROTATION-PLAN-20261129.md`.

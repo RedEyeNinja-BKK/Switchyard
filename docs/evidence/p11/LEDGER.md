@@ -99,3 +99,36 @@ Attribution: provider throughput (harness turn context vs per-minute input budge
 Both Lite candidates subsequently completed fixture t1 in a pinned workstream under the same harness; each needed one resume after Switchyard's per-minute input-token budget refused further calls, and both artifacts were verified independently on disk.
 
 V9 export committed alongside: `docs/evidence/p11/v9-gen26-server-export.json` (raw server read, revision 26, title V9.19, sha256 `b6226ade…`).
+## 2026-11-29 - vision activation, retry forwarding, V7.103
+
+### Production (activated, verified)
+
+| Item | Recorded evidence |
+|---|---|
+| CURRENT | `20261128T200050Z-0222872abcaecff1-02587e3e` (label `vision-inline-image-estimate-0222872a`) |
+| Binary | `0222872abcaecff13c50ad3cc5346ea4896269d559cb1cea88f32f6b44013bf0` (31,276,304 B), source `3f72ab74`, branch `fix/vision-inline-image-estimate-on-deployed` |
+| Manifest / capabilities | `02587e3e…` (145,413 B, unchanged) / `5c86a61c…` (25,483 B) |
+| Rollback target | `20261128T182648Z-6a8209f97101563b-02587e3e` - immediate predecessor, named protected in `PROTECTED` |
+| LAST-KNOWN-GOOD | `20261126T061331Z-65757ec7aaa51166-737a6887` (not promoted) |
+| Service | PID 920163, NRestarts=0, `/health` ok, `/v1/models` 74 |
+
+Gate record: candidate `release_validate` PASS, P9 `direct=55 qualified=55 failures=0`, capability shas match the candidate binary, quota-isolated preflight. Behavioural delta measured on a stub, not a provider: the same request body estimated **1,057** tokens on the predecessor `6a8209f9` and **5,122** on `0222872a`, against a 4,000-character caption beside a 128-character data URI. The live Discord attachment retest is requested and outstanding; it is the only end-to-end proof of the user-visible fix.
+
+### Retry contract - upstream `Retry-After` forwarding (source only, nothing deployed)
+
+The endpoint renders every LLM error a second time in the caller's wire format, and that render rebuilds the response from its `ApiError` extension. `upstream_error()` painted `Retry-After` onto the first render, so a passthrough 429 reached the caller without it while `max_retries = 1` still waited the advertised interval. Fixed by carrying the interval on the `ApiError` (`fd95db6`), with a render-level regression test for all three wire formats and a deployment-level negative control.
+
+Staging (scripted local stub, real HTTP, no provider contact): **48/48** on the fixed build `f403ef48`; **45/48** on the preserved pre-fix build `e4784cc9` with exactly `A4`, `G2`, `K3` failing. Coverage now includes streaming, cancellation during the advertised wait, and tool-replay byte identity, both at the HTTP wire and through the stock SDK. Details: `docs/evidence/p11/qualification/RETRY-STAGING-20261129.md`.
+
+Turnstone side: SDK retry suppression is complete across both protocol arms (`958af94`, OpenAI already, Anthropic added), asserted through `create_client` rather than by a client that sets the flag for itself; a new test proves a Stop inside a 20 s advertised wait returns in under 2 s and spends no retry. Regression sweep 204 passed.
+
+### Dashboards
+
+- **V7.103**, server version **108** (backup `turnstone-switchyard-v7-v107-20261128T202151Z.json`). Corrects panel 12007's rollback target from `20261128T040916Z-…-fc05b640` (two releases back) to `20261128T182648Z-…-02587e3e` (immediate predecessor, protected), and moves the release identity in panels 12001/12002/12004 to CURRENT; manifest bytes are unchanged. Published from a byte read, verified by an independent raw re-read: title, version, `CURRENT`/`Rollback target`/`LAST-KNOWN-GOOD` rows, four changed text panels and nothing else.
+- Revision chain: `scripts/economics/v7/revisions/v7_103.py` derives the write envelope from the checked-in base export, re-derives byte-identically on every run, and `--verify` compares the derived document with the published export (`v7-rev108-server-export.json`) - 7/7 text panels match. Exports: `v7-rev107-server-export.json`, `v7-rev108-server-export.json`.
+- Known cosmetic delta: the one-off script that emitted the V7.103 request created `"options": {}` on the eight collapsed-row panels. Row panels ignore `options`; the revision script does not create the key, so it will not recur. Recorded rather than republished because a further revision for an inert empty object would add churn without changing behaviour.
+- V9 untouched: `turnstone-switchyard-economics-v9`, version 30 (V9.20).
+
+### Blockers recorded, not bypassed
+
+The Turnstone model registry could not be read or written from this host: nodes 8082-8085 answer 401, node 8081 answers `000`, and the self-admin launcher refuses (`sudo: a password is required`). No credential was sought or borrowed; registry reconciliation remains open and is stated as unknown, not as current.

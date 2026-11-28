@@ -218,3 +218,43 @@ releases and drop the vision fix. `promote` is what moves LAST-KNOWN-GOOD and mu
 
 Artefacts: `docs/evidence/p11/ACTIVATION-PROPOSALS-20261129.md`,
 `docs/evidence/p11/TOKEN-ROTATION-PLAN-20261129.md`.
+
+### Review round B: three packets corrected (2026-11-29)
+
+Review corrections applied; nothing activated. `ACTIVATION-PACKETS-20261129B.md` supersedes the
+earlier proposal file, which now carries a supersession banner rather than being rewritten.
+
+**A (st-google).** Seven defects fixed at the adapter boundary: per-lane allowlist in
+`lib/policy.js` (caller, config and env ids all checked; unauthorised id refuses rather than
+falling back), `transcribeAudioWithContext` (the host skips `hasProviderAuthAvailable` for it,
+so the keyed path would have been skipped), `context.fsPolicy` canonical containment for
+robotics instead of `fs.readFile`, lane-aligned limits (audio 15 MiB/300 s, image 8 MiB, music
+1..120 s), refused rather than clamped duration, 15 s connect deadline, measured rather than
+requested duration, and one tool name. **22/22 tests, 5/5 mutants, contract check clean against
+the installed SDK.** Host copy re-synced, 9 files hash-identical, still inert.
+
+**B (retry).** Candidate published and read back: `feat/retry-contract-combined-20261129` head
+`3e97812…`, compare vs `3f72ab74…` = 26 files, +2222/−65; vision file `request_fit.rs` sha
+`e4bf5b1c…` identical at both commits. **The critical gap is confirmed: the Turnstone runtime
+change is installed on zero of five servers** - `sdk_retry_suppressed_origins` appears in 0 of
+21 overlay slots. The five servers are `turnstone-server` (:8080) plus `node@2..5`
+(:8082-:8085), and they run **two different slots** (`5776e045` on head/2/4, `bd249efb` on
+3/5, differing by one file), so a coordinated install needs two new slots. The four feature
+paths cannot be copied wholesale (the deployed files carry `model.openai_oauth_store` and a
+`workspace_id` parameter the source tree lacks), so the packet is an anchored insert-only patch
+against the deployed bytes.
+
+**Admin access established before B1**, and the recorded invocation was wrong: the sudoers
+grant matches a **zero-argument** launcher call, not an empty argument. MCP `initialize` and
+`tools/list` succeed, and `GET /v1/api/admin/model-definitions` on **console** returns 200
+(head 404s - the admin routes live on the console spec).
+
+**C (credential).** Consumers enumerated: `post_gh.py`, `post-issue-comment.py`,
+`tmp/post_reports.py`, `build-disk/gh_runs.py`, `gh_run_jobs.py`, and the two askpass helpers.
+The "two repositories" claim was wrong - consumers target at least Switchyard and
+agent-stack-private-development, with metrics-stack / gpu-resource-switcher / turnstone in
+earlier work. Measured scopes: classic = `delete:packages, project, repo, workflow,
+write:packages` (cannot be narrowed to two repos); fine-grained = no scope header, metadata and
+Actions read 200 on four probed repos. Replacement is a fine-grained token with per-repo
+Contents/Pull requests/Issues write and Actions read; verification needs one **real** contained
+write, not a dry run; revocation stays last and separately authorised.

@@ -1,3 +1,12 @@
+> **SUPERSEDED 2026-11-29 (review round B).** Use `ACTIVATION-PACKETS-20261129B.md`.
+> Corrections: (A) the adapters forwarded `request.model` unvalidated, had no lane
+> allowlist, read arbitrary paths, and clamped music duration; (B) deployment was not
+> binary-only - the Turnstone runtime change is installed on **zero** of five servers,
+> and a bare `rollback` targets LAST-KNOWN-GOOD, not the vision release; (C) the
+> credential serves more than two repositories and the classic token's `repo` scope
+> cannot be narrowed to them. Everything below is kept for the record and must not be
+> executed as written.
+
 # Activation proposals — 2026-11-29
 
 Three proposals, one authorisation gate. **Nothing in this document has been

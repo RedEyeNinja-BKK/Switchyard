@@ -12,7 +12,7 @@ copied by an operator, not run by the agent.
 | Row | Item | Type | Reversible by | Status |
 |---|---|---|---|---|
 | **R-A1** | Register `st-google` (3 keys + restart) | additive config | remove the same 3 keys + restart | proposed |
-| **R-B1** | Turnstone runtime overlay (5 servers, 2 base slots) | code | re-pin both slot drop-ins to `5776e045…` / `bd249efb…`, restart | proposed |
+| **R-B1** | Turnstone runtime overlay (5 servers, 2 base slots) | code | `rb1-runtime.sh --rollback`, restart | **staged + verified**, awaiting authorisation |
 | **R-B2** | Switchyard binary deploy `3e97812` | binary swap | `rollback 20261128T200050Z-0222872abcaecff1-02587e3e` | proposed |
 | **R-B3** | Turnstone setting `model.sdk_retry_suppressed_origins` | one setting + reload | clear setting + reload | proposed, blocked on R-B1+R-B2 |
 | **R-C1** | Install least-privilege fine-grained PAT | credential replace | restore prior file bytes | proposed |
@@ -232,9 +232,9 @@ Two corrections for the record: the grant matches a **zero-argument** invocation
 
 ## B.5 Order of operations (each step gated on the previous)
 
-1. **R-B1 — runtime first, setting empty.** Build two new slots from the two bases, apply the
-   anchored patch, verify by import + `--dry-run`-equivalent probe, then re-pin the per-instance
-   drop-ins and restart the five servers. The setting is **absent** throughout.
+1. **R-B1 — runtime first, setting empty.** Install the two staged slots (`B.10`), verify by
+   import + manifest, then re-point the five units and restart. The setting is **absent**
+   throughout.
 2. **Verify R-B1.** All five servers report the new slot; `settings_registry` exposes the key;
    a read of the effective config shows the origin list empty; no node logs
    `sdk_retry_suppressed` yet.
@@ -305,6 +305,79 @@ change, 3 failed-but-previous-restored-and-verified, 4 manual attention.
 `RETRY-CONTRACT-DEPLOY-PROPOSAL-20261129.md` is superseded by this section wherever it
 disagrees: it used a bare `rollback`, treated deployment as binary-only with the setting
 treated as installable by write, and did not include the runtime overlay.
+
+## B.10 The runtime artifact — built, and verified
+
+R-B1 is no longer a description of work to be done. Both slots exist, both carry a
+self-consistent manifest, and the installer refuses rather than guesses.
+
+| Item | `…-rb1-5776e0453a8cab67` | `…-rb1-bd249efb662dca89` |
+|---|---|---|
+| installed on | head (:8080), node2 (:8082), node4 (:8084) | node3 (:8083), node5 (:8085) |
+| base slot | `turnstone-v1.9.4-5776e0453a8cab67` | `turnstone-v1.9.4-bd249efb662dca89` |
+| tree | 516 files, `sha256sum -c MANIFEST.sha256` passes | same |
+
+The four retry files are **byte-identical in both slots** — the bases differ only in
+`core/session.py`, which this change does not touch:
+
+```
+77e214cd78fbd00d17f8e2766b7efcb4d2ed5ebaf34d51ac604baa9a015d2196  turnstone/core/providers/__init__.py
+724f831c4c199cd9453d18ed6abdb0ee1f32db6672f3850caa21feec38649206  turnstone/core/providers/_retry_scope.py
+bdb7efc760ff451e59d0fe550183e26be2cae9e1ad2b725c2791033e6350a5aa  turnstone/core/settings_registry.py
+c254624814dd6275ad931553cf4301322f0d08f1272fa289be06deefa2f4b398  turnstone/server.py
+```
+
+**How it was built.** `build_rb1.py --base <slot> --out <slot>` copies the deployed tree and
+applies eight anchored edits plus one added module. Anchors are exact and must match **once**;
+the manifest rule is the platform's own — proven by regenerating the base's `MANIFEST.sha256`
+byte-for-byte with it (515/515). The inherited `IDENTITY.json` is removed and replaced by
+`PATCH-NOTE.json`, because keeping a file that names the base artifact would misstate the tree.
+
+**Why an anchored patch and not a copy.** The source tree is *ahead in one direction and behind
+in another*: it lacks `model.openai_oauth_store` (removed) and `endpoint_bound_bearer`
+(removed), both live in the deployed bytes. Copying `settings_registry.py` or
+`providers/__init__.py` wholesale would silently delete two shipped features. The backwards
+probe asserts all three survivors on every build.
+
+**Controls actually run** (each one is a failure path, not a claim):
+
+| Control | Result |
+|---|---|
+| forward probe, both slots (13 assertions: default-port match, no widening to a non-default port, empty base_url, unparseable input, list-vs-string-vs-None, raising store keeps the declaration) | rc 0 on both |
+| backward probe — `model.openai_oauth_store`, `endpoint_bound_bearer`, `_reload_model_registry_locked` present | 3/3 both slots |
+| anchor removed from the base | REFUSED, slot removed |
+| anchor duplicated in the base | REFUSED, slot removed |
+| slot edited to lose `model.openai_oauth_store` | backward probe names the file |
+| new module deleted from a slot | forward probe fails to import |
+| one byte flipped in `_retry_scope.py` in the staged tree | installer REFUSED on the pin |
+| one byte flipped in a non-retry asset (`console/static/app.js`) | installer REFUSED on the manifest |
+| rebuild from the same base | identical file hashes |
+
+**The installer is per-instance on purpose.** The five units do not share one drop-in:
+`turnstone-node@.service.d/99-v194.conf` names the `5776e045` slot for every instance, while
+`turnstone-node@3` and `@5` override it with `99a-history-boundary.conf`. The installer writes
+`99z-rb1-retry-scope.conf` into each unit's own directory — later in sort order than both — so
+the change cannot move an instance that is not in scope, and a future template edit cannot
+silently relocate the fleet.
+
+```bash
+# 0. read-only: verify staged bytes, print the plan, report the current slots
+/var/tmp/p4-20261129/rb1/rb1-runtime.sh --check
+
+# 1. install both slots, re-point five units, restart, verify each, roll back on any failure
+/var/tmp/p4-20261129/rb1/rb1-runtime.sh --apply
+
+# 2. if anything must be undone
+/var/tmp/p4-20261129/rb1/rb1-runtime.sh --rollback
+```
+
+`--check` has been run: stage verified, plan printed, current state correctly reported as
+*not yet on the R-B1 slots*. `--apply` has **not** been run — it needs root and is R-B1.
+
+`--apply` saves the previous drop-ins under `/var/lib/turnstone/rb1-<stamp>/units/`, installs a
+`trap … ERR` that rolls back mid-flight, verifies each unit's resolved `ExecStart`, `MainPID`
+and `/health`, and refuses to finish if any node has already logged `sdk_retry_suppressed`. That
+last check is what keeps R-B1 from quietly becoming R-B3.
 
 ---
 
@@ -392,5 +465,5 @@ part of the closure evidence.
 | Packet | Ready to run | Blocked on |
 |---|---|---|
 | A — plugin registration | yes (22/22, 5/5 mutants, contract OK, parity OK) | R-A1 |
-| B — runtime then binary then setting | runtime patch still to be built | R-B1, then R-B2, then R-B3 |
+| B — runtime then binary then setting | yes — runtime artifact built and verified (`B.10`) | R-B1, then R-B2, then R-B3 |
 | C — credential replace | yes (consumers and scopes measured) | R-C1; R-C2 separate |

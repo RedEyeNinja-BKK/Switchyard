@@ -1,0 +1,7 @@
+        # Suppress the SDK's own retries only for a declared router endpoint, where
+        # Turnstone's ladder owns re-issuing and the upstream states its interval.
+        # Every other lane keeps the SDK's retry default: this factory must not
+        # change how a direct OpenAI/Anthropic/OpenRouter lane behaves.
+        retry_kwargs: dict[str, Any] = {}
+        if _retry_scope.suppresses(base_url):
+            retry_kwargs["max_retries"] = 0

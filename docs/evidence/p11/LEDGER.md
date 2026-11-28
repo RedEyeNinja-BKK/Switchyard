@@ -258,3 +258,36 @@ write:packages` (cannot be narrowed to two repos); fine-grained = no scope heade
 Actions read 200 on four probed repos. Replacement is a fine-grained token with per-repo
 Contents/Pull requests/Issues write and Actions read; verification needs one **real** contained
 write, not a dry run; revocation stays last and separately authorised.
+
+### R-B1 runtime artifact built and verified (2026-11-29)
+
+R-B1 moved from described to staged. Two derivative slots, built by anchored patch against the
+deployed bytes (a wholesale copy would delete `model.openai_oauth_store` and
+`endpoint_bound_bearer`, both live and both absent from the source tree):
+
+| slot | units |
+|---|---|
+| `turnstone-v1.9.4-rb1-5776e0453a8cab67` | head :8080, node2 :8082, node4 :8084 |
+| `turnstone-v1.9.4-rb1-bd249efb662dca89` | node3 :8083, node5 :8085 |
+
+The four retry files are byte-identical across both slots (the bases differ only in
+`core/session.py`, untouched here). Pins: `providers/__init__.py` 77e214cd…, `_retry_scope.py`
+724f831c…, `settings_registry.py` bdb7efc7…, `server.py` c2546248…. Each slot carries a
+516-file `MANIFEST.sha256` that `sha256sum -c` passes; the manifest rule was proved by
+regenerating the base's own manifest byte-for-byte with it. `IDENTITY.json` was removed and
+replaced with `PATCH-NOTE.json`, since the inherited file names the base artifact.
+
+Controls, all run: forward probe rc 0 on both slots (13 assertions incl. default-port match,
+no widening to a non-default port, list/str/None, raising store keeps the declaration);
+backward probe 3/3 on both; anchor removed -> REFUSED; anchor duplicated -> REFUSED; slot edited
+to lose a deployed-only feature -> named by the backward probe; module deleted -> forward probe
+fails; one byte flipped in `_retry_scope.py` -> installer REFUSED on the pin; one byte flipped in
+`console/static/app.js` -> REFUSED on the manifest; rebuild -> identical hashes; rebuild from the
+committed copy -> identical hashes.
+
+The installer writes a per-instance `99z-rb1-retry-scope.conf`, never a template drop-in: the
+template names one slot for all instances and node3/node5 override it, so a template edit would
+relocate instances outside the change. `--check` has been run (stage ok, plan printed, current
+state correctly "not yet on the R-B1 slots"). `--apply` has not: it needs root and is R-B1.
+
+Artifact: `docs/evidence/p11/rb1/` (`build_rb1.py`, `probe.py`, `rb1-runtime.sh`, payloads).

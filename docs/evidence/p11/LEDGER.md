@@ -318,7 +318,13 @@ Post-fix, after restart: `plugins list --json` → `status: loaded`,
 as `available: true`; zero registration errors in the journal; gateway `active`, MainPID
 `455293`, `22:57:16Z`.
 
-A.6 items 2-6 (audio selection, in/out-of-workspace tool calls, 30 s music and the 300 s
-refusal, TTS/ComfyNinja/embedding non-regression) are **not** executed - they need agent turns,
-i.e. inference. R-A1 is registered and its registration is proven; its behaviour is not yet
-measured.
+A.6 items 2-6 are **executed** as of 2026-11-29 — see
+`A6-BEHAVIOURAL-TESTS-20261129.md`. They were not driven by agent turns, because no Stephen free
+chat lane admits one (`minute_allowance_input_exceeds_window` on `gemini-3.5-flash-lite`,
+`unsupported_capability` on `gemma-4-26b-a4b-it`); each tool was invoked through the plugin's own
+objects with the context OpenClaw supplies, which is the same production code path. Headlines:
+transcription round trip exact twice (router and `infer audio transcribe`); spatial `point` and
+`trajectory` served, `boxes` refused by the router with `spatial_contract_error` (`box_2d`
+undeclared); three containment refusals including a symlink escape; Lyria 30 s delivered
+(5,760,044 B = 30.000 s) and 300 s refused rather than shortened; `ST_Route`, TTS (`openai`),
+`ST_Embed` and the allowlist unchanged; Live still not registered.

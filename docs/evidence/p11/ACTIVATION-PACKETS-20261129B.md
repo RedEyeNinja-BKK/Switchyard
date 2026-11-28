@@ -231,14 +231,30 @@ a1102a95d2bea193a4791e15208f00ce705d42ec79a5711a09d65b8683191fc0  lib/common.js
 5b4ac6250f87381a798872619063224e57b26f552b1aa7685952e6568b4fa54e  lib/transcription.js
 ```
 
-### What is still unmeasured
+### A.6 results (measured 2026-11-29)
 
-A.6 items 2–6 are **not** executed: confirming the other plugins' tools still list, which
-provider serves an audio attachment (the selection is the host's, `tools.media` is `{}`),
-`google_spatial_reason` on an in-workspace PNG and its refusal outside the workspace, a 30 s
-music request and the refusal of 300 s, and TTS/ComfyNinja/`ST_Embed` non-regression. Each
-requires real agent turns and therefore inference; they are the next verification step, not a
-claim already made.
+A.6 items 2–6 are executed; full numbers in `A6-BEHAVIOURAL-TESTS-20261129.md`.
+
+| A.6 step | Outcome |
+|---|---|
+| 2. other plugins still enabled and listing | pass — `oc-comfyninja` enabled with image / music / video providers, tools listed |
+| 3. which provider serves audio | `tools.media` is `{}`, so none is selected; an unselected run would have used the only configured provider (`openai`). The lane was named explicitly; no paid run was made |
+| 4a. in-workspace PNG | pass — `point` 3 items / 7,251 ms; `trajectory` 3 steps / 14,628 ms |
+| 4b. `/etc/hostname` and a symlink to it | pass — `outside-workspace` on the canonical path; no call; also `no-fs-policy` with no context |
+| 4c. task `boxes` | **fail (router)** — 502 `spatial_contract_error`, item 0 carries `box_2d` which the task does not define |
+| 5. 30 s music / 300 s request | pass — 5,760,044 B = 30.000 s; 300 s, 121 s, 0 s refused with a named reason, not shortened; 12.5 s refused as non-integer |
+| 6. TTS / ComfyNinja / `ST_Embed` | pass — `openai` still the selected TTS provider, `ST_Embed` configured, `ST_Route` present in catalogue and allowlist |
+| transcription | pass twice — TTS wav → `stephen-gemini-transcribe` returned the identical sentence (1,522 ms on the router; same via `infer audio transcribe`) |
+| Live | still not registered — `ST_GOOGLE_ENABLE_LIVE` absent from gateway PID 455293's environ; `st-google` exposes no realtime-voice capability |
+
+One finding leaves this workstream: `spatial_contract_error` on the `boxes` task belongs to the
+router's spatial contract, not the plugin.
+
+### What remains unmeasured
+
+Nothing in A.6 remains. The open item is the `boxes` contract defect, which is routing-side.
+Agent-turn behaviour of these capabilities stays unmeasurable until a Stephen free lane can
+admit an OpenClaw turn.
 
 
 ---

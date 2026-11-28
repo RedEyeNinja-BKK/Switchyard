@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Query, Request as HttpRequest, State};
-use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
+use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -2401,12 +2401,18 @@ fn upstream_error(status: StatusCode, body: &str, retry_after_secs: Option<u64>)
         .as_str()
         .filter(|code| !code.is_empty())
         .unwrap_or("upstream_error");
-    let mut response = error_response(status, message, "upstream_error", code);
-    if let Some(seconds) = retry_after_secs
-        && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
-    {
-        response.headers_mut().insert(RETRY_AFTER, value);
+    // The interval is carried on the error, not painted onto the response. `error_response`
+    // renders immediately, and the endpoint renders the same error again in the caller's wire
+    // format (`render_error_response`, which rebuilds the response from the `ApiError` it finds
+    // in the extensions). A header set on the first render is discarded by the second — which
+    // is exactly how a measured upstream `Retry-After` reached the caller as nothing while the
+    // direct-render unit test stayed green. Attaching the figure to the error makes the renderer
+    // the single authority, so every render publishes it.
+    let mut error = ApiError::new(status, message, "upstream_error", code);
+    if let Some(seconds) = retry_after_secs {
+        error = error.with_retry_after(seconds);
     }
+    let mut response = error.into_response(WireFormat::OpenAiChat);
     // Provider messages and codes can quote request content; log only fixed metadata.
     response
         .extensions_mut()
@@ -2911,6 +2917,7 @@ fn endpoint_listing(has_routing_log: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::header::RETRY_AFTER;
     use switchyard_llm_client::LlmCallObservation;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::{Notify, oneshot};
@@ -3447,6 +3454,46 @@ mod tests {
         let local = client_error(&LlmClientError::TemporarilyUnavailable);
         assert_eq!(local.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(local.headers().get(RETRY_AFTER).is_none());
+    }
+
+    // The header path the caller actually sees. Every LLM endpoint hands its response through
+    // `render_error_response` to convert it to the caller's wire format, and that function
+    // rebuilds the response from the `ApiError` extension. A header set on the first render is
+    // therefore thrown away, which is exactly what the staging harness measured on 2026-11-29:
+    // `max_retries = 1` waited the advertised interval (so the parse worked), while the caller
+    // received no `Retry-After`. This asserts the second render, for every wire format.
+    #[test]
+    fn upstream_retry_after_survives_the_wire_format_render() {
+        let body = r#"{"error":{"message":"slow down","code":"rate_limit"}}"#;
+        for wire_format in [
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            WireFormat::AnthropicMessages,
+        ] {
+            let forwarded = render_error_response(
+                upstream_error(StatusCode::TOO_MANY_REQUESTS, body, Some(7)),
+                wire_format,
+            );
+            assert_eq!(forwarded.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                forwarded.headers().get(RETRY_AFTER).map(|v| v.as_bytes()),
+                Some(&b"7"[..]),
+                "an advertised interval must survive {wire_format:?}"
+            );
+            assert!(
+                forwarded.extensions().get::<ApiError>().is_some(),
+                "the error stays available to a further render in {wire_format:?}"
+            );
+
+            let absent = render_error_response(
+                upstream_error(StatusCode::TOO_MANY_REQUESTS, body, None),
+                wire_format,
+            );
+            assert!(
+                absent.headers().get(RETRY_AFTER).is_none(),
+                "no interval is invented for {wire_format:?}"
+            );
+        }
     }
 
     #[test]

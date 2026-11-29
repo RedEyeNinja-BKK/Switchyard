@@ -1,0 +1,16 @@
+[
+ {
+  "timestamp": "2026-11-29T03:28:40",
+  "user_id": "p11-rb3",
+  "action": "setting.update",
+  "resource_id": "model.sdk_retry_suppressed_origins",
+  "detail": "{\"value\": \"\\\"https://switchyard-vm.tailc8ef7b.ts.net\\\"\", \"node_id\": \"\", \"path\": \"storage-api\"}"
+ },
+ {
+  "timestamp": "2026-11-28T06:55:18",
+  "user_id": "f8fae2349aa94e1eafe9ddb7c08c6f93",
+  "action": "setting.update",
+  "resource_id": "model.default_alias",
+  "detail": "{\"value\": \"smart-route\", \"node_id\": \"\"}"
+ }
+]

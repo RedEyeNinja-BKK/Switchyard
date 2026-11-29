@@ -954,6 +954,86 @@ mod tests {
         assert!(matches!(invalid, SpatialInvalid::BadCoordinate { .. }));
     }
 
+    /// ER-2's native form is exactly four integers. A shorter or longer array is a
+    /// malformed answer, not a box with different field names.
+    #[test]
+    fn a_box_2d_of_the_wrong_length_is_refused() {
+        for answer in [
+            r#"[{"label":"cup","box_2d":[100,200,300]}]"#,
+            r#"[{"label":"cup","box_2d":[100,200,300,400,500]}]"#,
+        ] {
+            let invalid = parse_spatial(SpatialTask::Boxes, answer, 10)
+                .expect_err("wrong length is not a box");
+            assert!(
+                matches!(invalid, SpatialInvalid::BadCoordinate { .. }),
+                "{answer} -> {invalid:?}"
+            );
+        }
+    }
+
+    /// Coordinates are integers in 0..=1000: a string, a fraction and a boolean are all
+    /// refused rather than coerced.
+    #[test]
+    fn a_box_2d_of_the_wrong_type_is_refused() {
+        for answer in [
+            r#"[{"label":"cup","box_2d":["100",200,300,400]}]"#,
+            r#"[{"label":"cup","box_2d":[100.5,200,300,400]}]"#,
+            r#"[{"label":"cup","box_2d":[100.0,200,300,400]}]"#,
+            r#"[{"label":"cup","box_2d":[true,200,300,400]}]"#,
+        ] {
+            let invalid = parse_spatial(SpatialTask::Boxes, answer, 10)
+                .expect_err("wrong type is not a coordinate");
+            assert!(
+                matches!(invalid, SpatialInvalid::BadCoordinate { .. }),
+                "{answer} -> {invalid:?}"
+            );
+        }
+    }
+
+    /// Both ends of the documented range are inclusive.
+    #[test]
+    fn a_box_2d_at_the_boundaries_is_accepted() {
+        let items = parse_spatial(
+            SpatialTask::Boxes,
+            r#"[{"label":"frame","box_2d":[0,0,1000,1000]}]"#,
+            10,
+        )
+        .expect("0 and 1000 are both inside the range");
+        assert_eq!(
+            items[0],
+            json!({"label":"frame","y":0,"x":0,"y2":1000,"x2":1000})
+        );
+    }
+
+    /// A degenerate box (zero height or width) describes no area but is legal under the
+    /// existing contract, which refuses only an INVERSION (y2 < y). This fixture exists so
+    /// the rule cannot be tightened silently into "area must be positive".
+    #[test]
+    fn a_degenerate_but_not_inverted_box_remains_legal() {
+        let items = parse_spatial(
+            SpatialTask::Boxes,
+            r#"[{"label":"line","box_2d":[500,100,500,400]}]"#,
+            10,
+        )
+        .expect("equality is not inversion");
+        assert_eq!(
+            items[0],
+            json!({"label":"line","y":500,"x":100,"y2":500,"x2":400})
+        );
+    }
+
+    /// The inversion rule applies to the native array form too, not only to `y`/`y2`.
+    #[test]
+    fn an_inverted_native_box_2d_is_refused() {
+        let invalid = parse_spatial(
+            SpatialTask::Boxes,
+            r#"[{"label":"cup","box_2d":[400,200,300,100]}]"#,
+            10,
+        )
+        .expect_err("inverted native box");
+        assert!(matches!(invalid, SpatialInvalid::InvertedBox { index: 0 }));
+    }
+
     #[test]
     fn a_box_with_both_box_2d_and_fields_is_refused() {
         // deny_unknown_fields is strict: mixing native and declared forms is not allowed.

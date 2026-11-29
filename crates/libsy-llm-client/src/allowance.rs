@@ -1932,12 +1932,25 @@ struct Ledger {
     /// Capped at [`MAX_OBSERVED_RATIO`]: a single vision request whose estimate skips inline
     /// base64 payloads (which the estimator cannot count) must not be able to poison a text
     /// lane permanently with a 30×+ ratio that outlives the minute window it was measured in.
-    observed_ratio: u32,
-    /// When  was last raised, on this host's clock.
     ///
-    /// Used to decay the ratio back toward 1.0 so one outlier does not poison the lane
-    /// until the process restarts. See [].
-    ratio_last_updated: Option<SystemTime>,
+    /// Stored as an immutable sample rather than a mutable running value: the value read at
+    /// any instant is derived from `(permille, at)`, so the result depends only on elapsed
+    /// time and never on how often anyone looked. A mutable value advanced on every read
+    /// made the half-life a function of polling frequency.
+    ratio_sample: Option<RatioSample>,
+}
+
+/// One observation of the provider's own input count against our estimate.
+///
+/// The pair is never partially rewritten: a read derives a decayed value from it, and only a
+/// genuinely higher observation (measured against the decayed value at that instant) replaces
+/// it. That keeps "decay" and "learn" from interfering with each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RatioSample {
+    /// Provider-reported input tokens over the estimate, in permille, floored at 1.0.
+    permille: u32,
+    /// When this observation was made, on this host's clock.
+    at: SystemTime,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2010,13 +2023,13 @@ impl QuotaGovernor {
         }
         let mut ledgers = self.ledgers.lock().unwrap_or_else(PoisonError::into_inner);
         let ledger = ledgers.entry(key.clone()).or_default();
-        // Decay the learned margin on the way in, not only when a request completes. A lane
-        // whose every admission is refused never reaches `reconcile`, so reconcile-only decay
-        // could never heal it: the outlier that raised the margin would persist until restart
-        // even though no traffic confirms it. Applying the decay here makes admission itself
-        // time-aware, so an idle lane recovers on the clock alone.
-        Self::decay_observed_ratio(ledger, now);
-        let effective = margin.widest(AdmissionMargin(ledger.observed_ratio.max(1_000)));
+        // The learned margin is derived at admission time from the sample's age, not only when
+        // a request completes. A lane whose every admission is refused never reaches
+        // `reconcile`, so reconcile-only decay could never heal it: the outlier that raised the
+        // margin would persist until restart even though no traffic confirms it. Because the
+        // sample is immutable, admission and a status read at the same instant see the same
+        // value, and an idle lane recovers on the clock alone.
+        let effective = margin.widest(AdmissionMargin(Self::decayed_ratio(ledger, now)));
         let reserved = effective.apply(input_tokens);
         if let Some(limit) = limits.input_tokens_per_minute
             && reserved > limit
@@ -2143,9 +2156,6 @@ impl QuotaGovernor {
         let Some(ledger) = ledgers.get_mut(&ticket.key) else {
             return;
         };
-        // Decay any stale learned margin before considering a new sample, so one outlier
-        // self-heals instead of poisoning the lane until the process restarts.
-        Self::decay_observed_ratio(ledger, now);
         let mut raised_ratio: Option<u32> = None;
         if let Some(spend) = ledger
             .spends
@@ -2166,61 +2176,51 @@ impl QuotaGovernor {
                     .unwrap_or(u32::MAX)
                     .max(1_000)
                     .min(MAX_OBSERVED_RATIO);
-                if ratio > ledger.observed_ratio {
-                    raised_ratio = Some(ratio);
-                }
+                raised_ratio = Some(ratio);
             }
         }
         if let Some(ratio) = raised_ratio {
-            ledger.observed_ratio = ratio;
-            ledger.ratio_last_updated = Some(now);
+            // Replace the anchor only if this observation beats what the current sample has
+            // decayed to BY NOW. A sample that has aged out cannot shield the lane from a
+            // fresh, larger one, and a stale low sample cannot overwrite a fresh high one.
+            Self::observe_ratio(ledger, ratio, now);
         }
     }
 
-    /// Decay a stale learned ratio back toward 1.0 so one outlier does not poison the lane
-    /// until the process restarts.
+    /// The learned ratio as it stands at `now`, in permille, floored at 1.0.
     ///
-    /// Exponential decay with a [`RATIO_DECAY_HALF_LIFE_SECONDS`] half-life: after ten
-    /// minutes the excess above 1.0 has halved, after twenty it is a quarter, and so on. A
-    /// ratio at the floor (1.0) is untouched.
-    ///
-    /// `ratio_last_updated` is advanced to `now` on every decay step, so repeated reads at
-    /// the same instant (or a burst of admissions between completions) each decay from where
-    /// the last read left off rather than re-decaying the original sample — no double
-    /// compounding. When the exponential has collapsed back onto the floor the timestamp is
-    /// cleared, so a lane at 1.0 carries no decay state.
-    fn decay_observed_ratio(ledger: &mut Ledger, now: SystemTime) {
-        let Some(last_updated) = ledger.ratio_last_updated else {
-            return;
+    /// Exponential decay with a [`RATIO_DECAY_HALF_LIFE_SECONDS`] half-life, computed from the
+    /// sample's own age. This is a pure function of `(sample, now)`: reading it a thousand
+    /// times, or once, at the same instant yields the same number, and the integral over a
+    /// minute is the same whether it was sampled once or sixty times. Nothing here mutates the
+    /// ledger, so a status read cannot shorten a lane's recovery.
+    fn decayed_ratio(ledger: &Ledger, now: SystemTime) -> u32 {
+        let Some(sample) = ledger.ratio_sample else {
+            return 1_000;
         };
-        if ledger.observed_ratio <= 1_000 {
-            ledger.ratio_last_updated = None;
-            return;
+        if sample.permille <= 1_000 {
+            return 1_000;
         }
-        let Ok(elapsed) = now.duration_since(last_updated) else {
-            return;
-        };
-        let elapsed_secs = elapsed.as_secs();
-        if elapsed_secs == 0 {
-            return;
+        // A clock that moved backwards yields zero elapsed, not a negative or a panic: the
+        // sample simply has not aged from the caller's point of view.
+        let elapsed = now.duration_since(sample.at).unwrap_or_default();
+        if elapsed.is_zero() {
+            return sample.permille;
         }
-        let half_life = RATIO_DECAY_HALF_LIFE_SECONDS as f64;
-        let decay_factor = 0.5f64.powf(elapsed_secs as f64 / half_life);
-        let new_ratio = 1_000.0 + (ledger.observed_ratio as f64 - 1_000.0) * decay_factor;
+        let factor = 0.5f64.powf(elapsed.as_secs_f64() / RATIO_DECAY_HALF_LIFE_SECONDS as f64);
+        let ratio = 1_000.0 + f64::from(sample.permille - 1_000) * factor;
         // Floor, never round: a value in (1_000, 1_001) would otherwise round back up to
         // 1_001 and stall one permille above the floor for ever, never reaching 1.0.
-        let new_ratio = new_ratio.floor() as u32;
-        if new_ratio <= 1_000 {
-            ledger.observed_ratio = 1_000;
-            ledger.ratio_last_updated = None;
-        } else if new_ratio < ledger.observed_ratio {
-            ledger.observed_ratio = new_ratio;
-            ledger.ratio_last_updated = Some(now);
-        } else {
-            // The sample is so recent the decay did not move it a whole permille; still
-            // advance the baseline so a later read measures from here, not from the outlier.
-            ledger.ratio_last_updated = Some(now);
+        (ratio.floor() as u32).clamp(1_000, MAX_OBSERVED_RATIO)
+    }
+
+    /// Record a new observation, keeping only evidence that beats the current sample's decay.
+    fn observe_ratio(ledger: &mut Ledger, permille: u32, now: SystemTime) {
+        let permille = permille.clamp(1_000, MAX_OBSERVED_RATIO);
+        if permille <= Self::decayed_ratio(ledger, now) {
+            return;
         }
+        ledger.ratio_sample = Some(RatioSample { permille, at: now });
     }
 
     /// The worst provider-reported input ratio this budget has observed, in permille.
@@ -2236,12 +2236,9 @@ impl QuotaGovernor {
     /// the same time-aware decay admission applies, so a read reports what a reservation made
     /// now would actually use rather than a stale high-water mark.
     pub fn observed_ratio_at(&self, key: &GovernorKey, now: SystemTime) -> u32 {
-        let mut ledgers = self.ledgers.lock().unwrap_or_else(PoisonError::into_inner);
-        match ledgers.get_mut(key) {
-            Some(ledger) => {
-                Self::decay_observed_ratio(ledger, now);
-                ledger.observed_ratio.max(1_000)
-            }
+        let ledgers = self.ledgers.lock().unwrap_or_else(PoisonError::into_inner);
+        match ledgers.get(key) {
+            Some(ledger) => Self::decayed_ratio(ledger, now),
             None => 1_000,
         }
     }
@@ -2339,47 +2336,155 @@ impl PacedQuota {
     }
 }
 
-/// A crude character-based estimate of a request body's input tokens, for pacing only.
+/// Tokens charged for one image part, mirroring the dispatch-side estimator.
 ///
-/// The governor needs a number before the call, and the only body it can see is the exact
-/// one about to be sent. Counting characters over every string in the body and dividing by
-/// four is the standard approximation. **It is not a measurement and must not be presented
-/// as one**: measured against the provider's own count it has erred by +24 % on one prompt
-/// and -16 % on another, so no accuracy figure is claimed.
+/// One figure for every vision leaf, because the provider is not known at admission: a
+/// candidate is chosen after this gate runs. An image is a picture, not prose -- charging its
+/// base64 payload at the text rate priced a 361 KB PNG at 120,425 tokens and refused a request
+/// that actually cost tens of thousands.
+const MEDIA_TOKENS: u64 = 4_096;
+
+/// Where a value sits in the request body.
 ///
-/// Strings that are themselves inline binary payloads (`data:` URIs) are skipped: their
-/// base64 length says nothing about the provider's image accounting, and counting it would
-/// refuse every vision request against a text budget. Those requests are paced by the
-/// request axis alone.
+/// The position is what decides whether a `data:` string is a picture or data. The previous
+/// estimator decided from the string's prefix alone, so it skipped *every* inline payload --
+/// including one nested in tool arguments, which is data the provider counts -- and could not
+/// charge an image part at all. Only a protocol content part can be a picture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Root,
+    Message,
+    Part,
+    Data,
+}
+
+/// The declared vocabulary for an image content part. Mirrors the dispatch-side gate, so a
+/// request this estimator admits is admitted on the same understanding of the wire.
+const IMAGE_PART_TYPES: &[&str] = &["image", "image_url", "input_image", "computer_screenshot"];
+
+fn is_image_location(url: &str) -> bool {
+    match url.strip_prefix("data:") {
+        Some(rest) => rest
+            .split([';', ','])
+            .next()
+            .is_some_and(|media| media.starts_with("image/")),
+        None => !url.is_empty(),
+    }
+}
+
+fn has_image_url(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        Some(serde_json::Value::String(url)) => is_image_location(url),
+        Some(serde_json::Value::Object(object)) => object
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(is_image_location),
+        _ => false,
+    }
+}
+
+fn is_image_part(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    match map.get("type").and_then(serde_json::Value::as_str) {
+        Some(kind) => IMAGE_PART_TYPES.contains(&kind),
+        None => has_image_url(map.get("image_url")),
+    }
+}
+
+fn opens_parts(key: &str) -> bool {
+    match key {
+        "content" => true,
+        _ => false,
+    }
+}
+
+fn is_payload_leaf(key: &str, value: &serde_json::Value) -> bool {
+    match key {
+        "image_url" | "url" => value
+            .as_str()
+            .is_some_and(|url| url.starts_with("data:")),
+        "data" | "b64_json" | "base64" => value.is_string(),
+        _ => false,
+    }
+}
+
+/// A position-aware estimate of a request body's input tokens, for pacing only.
+///
+/// The governor needs a number before the call, and the only body it can see is the exact one
+/// about to be sent. Text is still counted at four characters per token: this is an
+/// approximation, not a measurement, and no accuracy figure is claimed. What changed is the
+/// treatment of inline binary:
+///
+/// - A `data:` payload in a **media content part** is a picture. It is charged
+///   [`MEDIA_TOKENS`] once, and the payload leaf itself is not read as text; its sibling
+///   fields (a caption, a title) still are.
+/// - A `data:` payload anywhere else -- text content, tool arguments, arbitrary data -- is
+///   charged as text. It is real data the provider counts, and silently skipping it was how a
+///   request could be admitted on an estimate far below what the account was billed.
+/// - Nothing is ever skipped without a charge: there is no prefix test and no zero-cost leaf.
 ///
 /// The caller applies [`AdmissionMargin`] to the result before it reaches a window, and
 /// [`QuotaGovernor::reconcile`] corrects the window afterwards with what the provider
-/// reported. This function's job is only to be cheap, deterministic and available before
-/// any bytes leave the process.
+/// reported.
 pub fn estimate_input_tokens(body: &serde_json::Value) -> u64 {
-    fn count(value: &serde_json::Value, characters: &mut u64) {
+    fn walk(value: &serde_json::Value, characters: &mut u64, slot: Slot) {
         match value {
             serde_json::Value::String(text) => {
-                if !text.starts_with("data:") {
-                    *characters += u64::try_from(text.chars().count()).unwrap_or(u64::MAX);
-                }
+                *characters += u64::try_from(text.chars().count()).unwrap_or(u64::MAX);
             }
             serde_json::Value::Array(items) => {
                 for item in items {
-                    count(item, characters);
+                    walk(item, characters, slot);
+                }
+            }
+            serde_json::Value::Object(fields) if slot == Slot::Part && is_image_part(fields) => {
+                // The picture itself is one fixed charge. Its payload leaf is skipped (its
+                // length says nothing about the provider's image accounting); every other
+                // field is prose and is counted.
+                *characters += MEDIA_TOKENS.saturating_mul(4);
+                for (key, child) in fields {
+                    // `image_url`/`source` are containers: the bytes sit one level in
+                    // (`url`, `data`) and their sibling fields are metadata worth counting.
+                    if matches!(key.as_str(), "image_url" | "source") && child.is_object() {
+                        if let Some(inner_fields) = child.as_object() {
+                            for (inner, inner_value) in inner_fields {
+                                if !is_payload_leaf(inner, inner_value) {
+                                    walk(inner_value, characters, Slot::Data);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if is_payload_leaf(key, child) {
+                        continue;
+                    }
+                    walk(child, characters, Slot::Data);
                 }
             }
             serde_json::Value::Object(fields) => {
-                for field in fields.values() {
-                    count(field, characters);
+                for (key, child) in fields {
+                    let next = if slot == Slot::Root {
+                        match key.as_str() {
+                            "messages" | "input" => Slot::Message,
+                            "system" => Slot::Part,
+                            _ => Slot::Data,
+                        }
+                    } else if slot == Slot::Message && opens_parts(key) {
+                        Slot::Part
+                    } else {
+                        Slot::Data
+                    };
+                    walk(child, characters, next);
                 }
             }
-            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
-            }
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_) => {}
         }
     }
+    // The walk accumulates CHARACTERS, and media parts contribute `MEDIA_TOKENS * 4` so that
+    // the single division below lands exactly on the token budget.
     let mut characters = 0_u64;
-    count(body, &mut characters);
+    walk(body, &mut characters, Slot::Root);
     (characters / 4).max(1)
 }
 
@@ -2992,19 +3097,85 @@ mod tests {
 
     /// The estimate counts message text and never treats a base64 payload as prompt text.
     #[test]
-    fn the_token_estimate_counts_text_and_ignores_inline_binary() {
+    fn the_token_estimate_counts_text_and_charges_media_by_position() {
         let plain = serde_json::json!({
             "messages": [{"role": "user", "content": "a".repeat(4_000)}]
         });
-        let with_image = serde_json::json!({
+        // A `data:` string at the ROOT is data, not a picture: it must be counted, not skipped.
+        let stray_payload = serde_json::json!({
             "messages": [{"role": "user", "content": "a".repeat(4_000)}],
             "image_url": format!("data:image/png;base64,{}", "A".repeat(40_000)),
         });
+        // The same payload inside a content part IS the picture, and is charged once.
+        let image_part = serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "a".repeat(4_000)},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", "A".repeat(40_000))}}
+            ]}]
+        });
         // 4,000 characters of content plus the four-character role, divided by four.
         assert_eq!(estimate_input_tokens(&plain), 1_001);
-        assert_eq!(estimate_input_tokens(&with_image), 1_001);
+        // 4,000 characters + 40,000 characters of base64 / 4, plus the role.
+        assert_eq!(estimate_input_tokens(&stray_payload), 11_006);
+        // The image part adds the fixed media budget and the payload is not read as text.
+        let text_only = serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "a".repeat(4_000)}
+            ]}]
+        });
+        let with_image = estimate_input_tokens(&image_part);
+        let media_charge = with_image - estimate_input_tokens(&text_only);
+        assert!(
+            (MEDIA_TOKENS..MEDIA_TOKENS + 64).contains(&media_charge),
+            "one image part costs the media budget, got {media_charge}"
+        );
+        // The payload's length must not move the answer: 40 KB and 400 KB base64 agree.
+        let big = serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "a".repeat(4_000)},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", "A".repeat(400_000))}}
+            ]}]
+        });
+        assert_eq!(estimate_input_tokens(&big), with_image);
         // An empty body is never zero tokens: it is still a request.
         assert_eq!(estimate_input_tokens(&serde_json::json!({})), 1);
+    }
+
+    /// A caption beside the payload is prose and is still counted; only the bytes are skipped.
+    #[test]
+    fn an_image_part_counts_its_caption_but_not_its_bytes() {
+        let bare = serde_json::json!({
+            "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_image", "image_url": format!("data:image/png;base64,{}", "A".repeat(40_000))}
+            ]}]
+        });
+        let captioned = serde_json::json!({
+            "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_image",
+                 "image_url": format!("data:image/png;base64,{}", "A".repeat(40_000)),
+                 "caption": "b".repeat(4_000)}
+            ]}]
+        });
+        let delta = estimate_input_tokens(&captioned) - estimate_input_tokens(&bare);
+        assert_eq!(delta, 1_000, "4,000 caption characters are 1,000 tokens");
+    }
+
+    /// Tool arguments carrying a base64 blob are data the provider counts.
+    #[test]
+    fn a_data_uri_in_tool_arguments_is_counted_as_text() {
+        let body = serde_json::json!({
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function",
+                     "function": {"name": "upload", "arguments": "{\"blob\":\"data:image/png;base64,AAAAAAAA\"}"}}
+                ]}
+            ]
+        });
+        let estimate = estimate_input_tokens(&body);
+        assert!(
+            estimate > 10,
+            "the inline arguments are counted, not skipped, got {estimate}"
+        );
     }
     // ---- The measured Gemma overrun, as a regression -------------------------------
 
@@ -3436,6 +3607,150 @@ mod tests {
         assert!(
             reason.contains(&counter.path().display().to_string()),
             "the refusal must name the path: {reason}"
+        );
+    }
+
+    // ---- Frequency-independent decay -------------------------------------------------
+
+    /// The same elapsed time must yield the same margin whether it was sampled once or six
+    /// hundred times. This is the defect the mutable running value had: every read advanced the
+    /// baseline, so frequent readers decayed faster than idle ones.
+    #[test]
+    fn decay_is_independent_of_how_often_it_is_read() {
+        let key = governor_key("m");
+        let limits = minute_limits(Some(10), Some(1_000_000));
+        let pad = AdmissionMargin::NONE;
+
+        let sampled = QuotaGovernor::new();
+        let ticket = sampled
+            .reserve_with_margin_at(&key, limits, pad, 1_000, instant(0))
+            .expect("fits")
+            .expect("paced");
+        sampled.reconcile_at(&ticket, 2_000, instant(0));
+        for second in 1..=600 {
+            let _ = sampled.observed_ratio_at(&key, instant(second));
+        }
+        let frequent = sampled.observed_ratio_at(&key, instant(600));
+
+        let idle = QuotaGovernor::new();
+        let ticket = idle
+            .reserve_with_margin_at(&key, limits, pad, 1_000, instant(0))
+            .expect("fits")
+            .expect("paced");
+        idle.reconcile_at(&ticket, 2_000, instant(0));
+        let single = idle.observed_ratio_at(&key, instant(600));
+
+        assert_eq!(frequent, single, "600 reads and 1 read disagree at the same instant");
+        assert_eq!(single, 1_500, "the excess halves exactly once in one half-life");
+    }
+
+    /// One half-life halves the excess once; ten half-lives remove it.
+    #[test]
+    fn the_half_life_is_exact_and_reaches_the_floor() {
+        let governor = QuotaGovernor::new();
+        let key = governor_key("m");
+        let limits = minute_limits(Some(10), Some(1_000_000));
+        let pad = AdmissionMargin::NONE;
+        let ticket = governor
+            .reserve_with_margin_at(&key, limits, pad, 1_000, instant(0))
+            .expect("fits")
+            .expect("paced");
+        governor.reconcile_at(&ticket, 3_000, instant(0));
+        assert_eq!(governor.observed_ratio_at(&key, instant(0)), 3_000);
+        assert_eq!(governor.observed_ratio_at(&key, instant(600)), 2_000);
+        assert_eq!(governor.observed_ratio_at(&key, instant(1_200)), 1_500);
+        assert_eq!(governor.observed_ratio_at(&key, instant(7_200)), 1_000);
+    }
+
+    /// A read in the middle must not change the value at the end: recovery is a function of
+    /// the clock, not of observation.
+    #[test]
+    fn a_read_in_the_middle_does_not_shorten_recovery() {
+        let governor = QuotaGovernor::new();
+        let key = governor_key("m");
+        let limits = minute_limits(Some(10), Some(1_000_000));
+        let pad = AdmissionMargin::NONE;
+        let ticket = governor
+            .reserve_with_margin_at(&key, limits, pad, 1_000, instant(0))
+            .expect("fits")
+            .expect("paced");
+        governor.reconcile_at(&ticket, 2_000, instant(0));
+        let _ = governor.observed_ratio_at(&key, instant(300));
+        let with_read = governor.observed_ratio_at(&key, instant(900));
+
+        let control = QuotaGovernor::new();
+        let ticket = control
+            .reserve_with_margin_at(&key, limits, pad, 1_000, instant(0))
+            .expect("fits")
+            .expect("paced");
+        control.reconcile_at(&ticket, 2_000, instant(0));
+        let without_read = control.observed_ratio_at(&key, instant(900));
+        assert_eq!(with_read, without_read);
+    }
+
+    /// A clock that steps backwards must not panic or inflate the sample.
+    #[test]
+    fn a_backwards_clock_leaves_the_sample_intact() {
+        let governor = QuotaGovernor::new();
+        let key = governor_key("m");
+        let limits = minute_limits(Some(10), Some(1_000_000));
+        let pad = AdmissionMargin::NONE;
+        let ticket = governor
+            .reserve_with_margin_at(&key, limits, pad, 1_000, instant(600))
+            .expect("fits")
+            .expect("paced");
+        governor.reconcile_at(&ticket, 2_000, instant(600));
+        assert_eq!(governor.observed_ratio_at(&key, instant(0)), 2_000);
+    }
+
+    /// A repeated genuine underestimate keeps the anchor fresh; a smaller, later observation
+    /// does not overwrite a larger one that has not decayed past it.
+    #[test]
+    fn only_evidence_that_beats_the_decayed_sample_replaces_it() {
+        let governor = QuotaGovernor::new();
+        let key = governor_key("m");
+        let limits = minute_limits(Some(10), Some(1_000_000));
+        let pad = AdmissionMargin::NONE;
+        let ticket = governor
+            .reserve_with_margin_at(&key, limits, pad, 1_000, instant(0))
+            .expect("fits")
+            .expect("paced");
+        governor.reconcile_at(&ticket, 3_000, instant(0));
+        // 10 s later the sample has decayed by well under a permille; 2.5x does not beat it.
+        let ticket = governor
+            .reserve_with_margin_at(&key, limits, pad, 1_000, instant(10))
+            .expect("fits")
+            .expect("paced");
+        governor.reconcile_at(&ticket, 2_500, instant(10));
+        assert_eq!(governor.observed_ratio_at(&key, instant(10)), 2_977);
+
+        // Far later the 3x sample has decayed below 2.5x, so fresh evidence re-anchors.
+        let later = 1_200;
+        let ticket = governor
+            .reserve_with_margin_at(&key, limits, pad, 1_000, instant(later))
+            .expect("fits")
+            .expect("paced");
+        governor.reconcile_at(&ticket, 2_500, instant(later));
+        assert_eq!(governor.observed_ratio_at(&key, instant(later)), 2_500);
+    }
+
+    /// The two sizes named in the incident record, against one window.
+    #[test]
+    fn a_95k_request_fits_a_100k_window_and_a_250k_one_does_not() {
+        let governor = QuotaGovernor::new();
+        let key = governor_key("m");
+        let limits = minute_limits(Some(60), Some(100_000));
+        let pad = AdmissionMargin::NONE;
+        assert!(
+            governor
+                .reserve_with_margin_at(&key, limits, pad, 95_000, instant(0))
+                .expect("95K fits a 100K window")
+                .is_some()
+        );
+        let refused = governor.reserve_with_margin_at(&key, limits, pad, 250_000, instant(1));
+        assert!(
+            matches!(refused, Err(PacingError::ExceedsWindow { needed: 250_000, limit: 100_000, .. })),
+            "250K must be refused before egress, got {refused:?}"
         );
     }
 }

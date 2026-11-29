@@ -2010,6 +2010,12 @@ impl QuotaGovernor {
         }
         let mut ledgers = self.ledgers.lock().unwrap_or_else(PoisonError::into_inner);
         let ledger = ledgers.entry(key.clone()).or_default();
+        // Decay the learned margin on the way in, not only when a request completes. A lane
+        // whose every admission is refused never reaches `reconcile`, so reconcile-only decay
+        // could never heal it: the outlier that raised the margin would persist until restart
+        // even though no traffic confirms it. Applying the decay here makes admission itself
+        // time-aware, so an idle lane recovers on the clock alone.
+        Self::decay_observed_ratio(ledger, now);
         let effective = margin.widest(AdmissionMargin(ledger.observed_ratio.max(1_000)));
         let reserved = effective.apply(input_tokens);
         if let Some(limit) = limits.input_tokens_per_minute
@@ -2107,20 +2113,29 @@ impl QuotaGovernor {
     /// equivalent) from the response. Two things happen, and only ever upward:
     ///
     /// - The request's own slot rises to the reported count if that is larger than what was
-    ///   reserved. The extra tokens are spent from this window now rather than discovered as
-    ///   an overrun by the provider's meter later, which is the point: the next request on
-    ///   this model must see less headroom than the estimate implied.
-    ///   When the learned ratio is already capped at [`MAX_OBSERVED_RATIO`], the estimator is
-    ///   clearly broken (it skipped inline base64 payloads), so the inflated actual is not
-    ///   charged against the window — doing so would punish the lane for an estimator artifact.
+    ///   reserved, **unconditionally**. The provider billed that input, so the window must
+    ///   show it: an actual that looks implausibly large against our estimate is still real
+    ///   spend, and hiding it would make the ledger disagree with the account. The extra
+    ///   tokens are spent from this window now rather than discovered as an overrun by the
+    ///   provider's meter later, which is the point: the next request on this model must see
+    ///   less headroom than the estimate implied.
     /// - The ledger's learned ratio rises to cover this sample, so the next reservation on
     ///   this model is padded to the worst observed under-count instead of waiting for an
-    ///   operator to guess a pad.
+    ///   operator to guess a pad. Only this ratio — never the charge above — is bounded, by
+    ///   [`MAX_OBSERVED_RATIO`]: a 35x sample from an estimator that skipped an inline base64
+    ///   payload must not lock the model out of text for ever. The ratio also decays, so the
+    ///   lane heals on its own clock even if no later request ever completes.
     ///
     /// Nothing is ever reduced. A request that reached the provider spent what it spent, and
     /// a reported count below the reservation is an over-count that needs no correction -
     /// refunding it would let a burst of short prompts buy back room a long one already used.
     pub fn reconcile(&self, ticket: &PacingTicket, actual_tokens: u64) {
+        self.reconcile_at(ticket, actual_tokens, SystemTime::now());
+    }
+
+    /// [`QuotaGovernor::reconcile`] on an explicit clock, so the decay it triggers is
+    /// deterministic under test.
+    pub fn reconcile_at(&self, ticket: &PacingTicket, actual_tokens: u64, now: SystemTime) {
         if actual_tokens == 0 {
             return;
         }
@@ -2128,34 +2143,37 @@ impl QuotaGovernor {
         let Some(ledger) = ledgers.get_mut(&ticket.key) else {
             return;
         };
-        // Decay any stale ratio before considering a new sample, so one outlier self-heals
-        // instead of poisoning the lane until the process restarts.
-        Self::decay_observed_ratio(ledger, SystemTime::now());
+        // Decay any stale learned margin before considering a new sample, so one outlier
+        // self-heals instead of poisoning the lane until the process restarts.
+        Self::decay_observed_ratio(ledger, now);
         let mut raised_ratio: Option<u32> = None;
         if let Some(spend) = ledger
             .spends
             .iter_mut()
             .find(|spend| spend.sequence == ticket.sequence)
         {
+            // The provider's own input count is real spend and is *always* charged. A large
+            // ratio between it and our estimate does not make the spend invalid: the account
+            // was billed, so the window must reflect it. Only the learned margin below is
+            // bounded — the actual charge never is.
+            spend.tokens = spend.tokens.max(actual_tokens);
             if spend.estimated > 0 {
                 let ratio = u128::from(actual_tokens) * 1_000 / u128::from(spend.estimated);
-                let ratio = u32::try_from(ratio).unwrap_or(u32::MAX).max(1_000).min(MAX_OBSERVED_RATIO);
+                // Bound only the *margin* the ratio will pad future reservations with. A 30x+
+                // sample is capped so it cannot lock out later text requests forever; the cap
+                // never touches `spend.tokens`, which was already charged in full above.
+                let ratio = u32::try_from(ratio)
+                    .unwrap_or(u32::MAX)
+                    .max(1_000)
+                    .min(MAX_OBSERVED_RATIO);
                 if ratio > ledger.observed_ratio {
                     raised_ratio = Some(ratio);
                 }
-                // A capped ratio means the estimator skipped inline payloads — the actual is
-                // not chargeable against the window, because the lane is being punished for an
-                // estimator artifact rather than for real traffic.
-                if ratio < MAX_OBSERVED_RATIO {
-                    spend.tokens = spend.tokens.max(actual_tokens);
-                }
-            } else {
-                spend.tokens = spend.tokens.max(actual_tokens);
             }
         }
         if let Some(ratio) = raised_ratio {
             ledger.observed_ratio = ratio;
-            ledger.ratio_last_updated = Some(SystemTime::now());
+            ledger.ratio_last_updated = Some(now);
         }
     }
 
@@ -2163,28 +2181,45 @@ impl QuotaGovernor {
     /// until the process restarts.
     ///
     /// Exponential decay with a [`RATIO_DECAY_HALF_LIFE_SECONDS`] half-life: after ten
-    /// minutes a 3× ratio has halved toward 1.0, after twenty minutes it is a quarter of the
-    /// way back, and so on. A ratio at the floor (1.0) is untouched.
+    /// minutes the excess above 1.0 has halved, after twenty it is a quarter, and so on. A
+    /// ratio at the floor (1.0) is untouched.
+    ///
+    /// `ratio_last_updated` is advanced to `now` on every decay step, so repeated reads at
+    /// the same instant (or a burst of admissions between completions) each decay from where
+    /// the last read left off rather than re-decaying the original sample — no double
+    /// compounding. When the exponential has collapsed back onto the floor the timestamp is
+    /// cleared, so a lane at 1.0 carries no decay state.
     fn decay_observed_ratio(ledger: &mut Ledger, now: SystemTime) {
         let Some(last_updated) = ledger.ratio_last_updated else {
             return;
         };
+        if ledger.observed_ratio <= 1_000 {
+            ledger.ratio_last_updated = None;
+            return;
+        }
         let Ok(elapsed) = now.duration_since(last_updated) else {
             return;
         };
         let elapsed_secs = elapsed.as_secs();
-        if elapsed_secs == 0 || ledger.observed_ratio <= 1_000 {
+        if elapsed_secs == 0 {
             return;
         }
         let half_life = RATIO_DECAY_HALF_LIFE_SECONDS as f64;
         let decay_factor = 0.5f64.powf(elapsed_secs as f64 / half_life);
         let new_ratio = 1_000.0 + (ledger.observed_ratio as f64 - 1_000.0) * decay_factor;
-        let new_ratio = new_ratio.round() as u32;
+        // Floor, never round: a value in (1_000, 1_001) would otherwise round back up to
+        // 1_001 and stall one permille above the floor for ever, never reaching 1.0.
+        let new_ratio = new_ratio.floor() as u32;
         if new_ratio <= 1_000 {
             ledger.observed_ratio = 1_000;
             ledger.ratio_last_updated = None;
         } else if new_ratio < ledger.observed_ratio {
             ledger.observed_ratio = new_ratio;
+            ledger.ratio_last_updated = Some(now);
+        } else {
+            // The sample is so recent the decay did not move it a whole permille; still
+            // advance the baseline so a later read measures from here, not from the outlier.
+            ledger.ratio_last_updated = Some(now);
         }
     }
 
@@ -2194,10 +2229,21 @@ impl QuotaGovernor {
     /// operator can see what the estimator is actually doing on one model instead of
     /// reasoning from two unrelated samples.
     pub fn observed_ratio(&self, key: &GovernorKey) -> u32 {
-        let ledgers = self.ledgers.lock().unwrap_or_else(PoisonError::into_inner);
-        ledgers
-            .get(key)
-            .map_or(1_000, |ledger| ledger.observed_ratio.max(1_000))
+        self.observed_ratio_at(key, SystemTime::now())
+    }
+
+    /// [`QuotaGovernor::observed_ratio`] on an explicit clock: the reported margin reflects
+    /// the same time-aware decay admission applies, so a read reports what a reservation made
+    /// now would actually use rather than a stale high-water mark.
+    pub fn observed_ratio_at(&self, key: &GovernorKey, now: SystemTime) -> u32 {
+        let mut ledgers = self.ledgers.lock().unwrap_or_else(PoisonError::into_inner);
+        match ledgers.get_mut(key) {
+            Some(ledger) => {
+                Self::decay_observed_ratio(ledger, now);
+                ledger.observed_ratio.max(1_000)
+            }
+            None => 1_000,
+        }
     }
 
     /// The window's current spend for `key`, for reporting and tests.
@@ -3035,17 +3081,26 @@ mod tests {
         assert_eq!(governor.used(&key, instant(0)), (1, 2_600));
 
         // The provider says this request read 4,000 tokens, not 2,600.
-        governor.reconcile(&ticket, 4_000);
+        governor.reconcile_at(&ticket, 4_000, instant(0));
         assert_eq!(governor.used(&key, instant(0)), (1, 4_000));
 
         // And the learned ratio now pads the next reservation at 2.0x, not 1.3x.
-        assert_eq!(governor.observed_ratio(&key), 2_000);
+        assert_eq!(governor.observed_ratio_at(&key, instant(0)), 2_000);
+        // One second later the margin has decayed by a fraction of a permille at the 600s
+        // half-life, so the second reservation still pads at very nearly 2.0x rather than a
+        // round 4,000. Assert the property, not a particular rounding: the excess must stay
+        // within a permille of 2.0x, and must not have been refunded to the 1.3x pad.
         let next = governor
             .reserve_with_margin_at(&key, limit, pad, 2_000, instant(1))
             .expect("fits")
             .expect("paced");
-        assert_eq!(governor.used(&key, instant(1)), (2, 8_000));
-        // The second reservation alone is 4,000 - twice the estimate.
+        let (requests, tokens) = governor.used(&key, instant(1));
+        assert_eq!(requests, 2);
+        assert!(
+            (7_990..8_000).contains(&tokens),
+            "the learned 2.0x margin must survive one second intact, got {tokens}"
+        );
+        // The second reservation alone is ~4,000 - twice the estimate.
         drop(next);
     }
 
@@ -3061,15 +3116,16 @@ mod tests {
             .expect("fits")
             .expect("paced");
         assert_eq!(governor.used(&key, instant(0)), (1, 6_000));
-        governor.reconcile(&ticket, 1_000);
+        governor.reconcile_at(&ticket, 1_000, instant(0));
         assert_eq!(governor.used(&key, instant(0)), (1, 6_000));
         assert_eq!(governor.observed_ratio(&key), 1_000);
     }
 
-    /// The learned ratio survives that request's own expiry: it is evidence about the
-    /// estimator, not about the minute.
+    /// The learned ratio outlives the window it was measured in for a while, but now decays:
+    /// it is evidence about the estimator, not about the minute, yet it must not be permanent.
+    /// Within the 10-minute half-life it still pads; long after it collapses back to 1.0.
     #[test]
-    fn the_learned_ratio_outlives_the_window_it_was_measured_in() {
+    fn the_learned_ratio_outlives_the_window_but_decays_on_its_own_clock() {
         let governor = QuotaGovernor::new();
         let key = governor_key("m");
         let limits = minute_limits(Some(10), Some(100_000));
@@ -3078,17 +3134,34 @@ mod tests {
             .reserve_with_margin_at(&key, limits, pad, 1_000, instant(0))
             .expect("fits")
             .expect("paced");
-        governor.reconcile(&ticket, 1_400);
-        assert_eq!(governor.observed_ratio(&key), 1_400);
-        // Two minutes later the spends have aged out; the ratio has not.
+        governor.reconcile_at(&ticket, 1_400, instant(0));
+        assert_eq!(governor.observed_ratio_at(&key, instant(0)), 1_400);
+        // Two minutes later the spends have aged out; the ratio has decayed a little but is
+        // still padding (2 minutes is a fifth of the 10-minute half-life).
         assert_eq!(governor.used(&key, instant(120)), (0, 0));
-        assert_eq!(governor.observed_ratio(&key), 1_400);
+        let decayed = governor.observed_ratio_at(&key, instant(120));
+        assert!(
+            (1_000..1_400).contains(&decayed),
+            "after 120s the 1.4x margin decays toward 1.0, got {decayed}"
+        );
         let ticket = governor
             .reserve_with_margin_at(&key, limits, pad, 1_000, instant(120))
             .expect("fits")
             .expect("paced");
-        assert_eq!(governor.used(&key, instant(120)), (1, 1_400));
+        // The reservation uses the decayed margin, below the original 1,400.
+        assert_eq!(governor.used(&key, instant(120)), (1, u64::from(decayed)));
         drop(ticket);
+
+        // Many half-lives later (four hours is 24 half-lives) the margin has collapsed
+        // back onto the floor: 400 permille of padding cannot survive that much idle time.
+        let quiet = 4 * 60 * 60;
+        assert_eq!(governor.observed_ratio_at(&key, instant(quiet)), 1_000);
+        let recovered = governor
+            .reserve_with_margin_at(&key, limits, pad, 1_000, instant(quiet))
+            .expect("fits")
+            .expect("paced");
+        assert_eq!(governor.used(&key, instant(quiet)), (1, 1_000));
+        drop(recovered);
     }
 
     /// `reconcile` on a ticket the ledger no longer holds (released, or already expired)
@@ -3103,14 +3176,19 @@ mod tests {
             .expect("fits")
             .expect("paced");
         governor.release(&ticket);
-        governor.reconcile(&ticket, 9_000);
+        governor.reconcile_at(&ticket, 9_000, instant(0));
         assert_eq!(governor.used(&key, instant(0)), (0, 0));
     }
 
-    /// A single vision-style outlier cannot poison a text lane forever: the learned ratio is
-    /// capped at MAX_OBSERVED_RATIO, and once a window ages out the lane is usable again.
+    /// The registered incident, and the invariant that replaced the (wrong) suppression.
+    ///
+    /// A vision request whose estimate skips the base64 payload (~23K) against a provider
+    /// count of ~812K is *real spend*: the account was billed, so the window must show it.
+    /// What must NOT happen is the 35x ratio permanently poisoning every later text request.
+    /// So: the full 812K is charged (never suppressed), the *margin* is capped at
+    /// MAX_OBSERVED_RATIO so text stays admissible, and the margin decays so the lane heals.
     #[test]
-    fn an_observed_ratio_outlier_is_capped_and_does_not_lock_out_the_lane() {
+    fn a_vision_outlier_is_fully_charged_but_only_caps_the_margin() {
         let governor = QuotaGovernor::new();
         let key = governor_key("google/gemini-3.5-flash-lite");
         // 250K input tokens per minute, no request axis.
@@ -3122,23 +3200,79 @@ mod tests {
             .reserve_with_margin_at(&key, limits, AdmissionMargin::NONE, 23_473, instant(0))
             .expect("the vision request fits")
             .expect("paced");
-        governor.reconcile(&ticket, 812_000);
+        governor.reconcile_at(&ticket, 812_000, instant(0));
+
+        // The full reported spend is charged — never suppressed for being a large outlier.
+        // The window now shows the overrun, which is the truth the account sees.
+        let (requests, tokens) = governor.used(&key, instant(0));
+        assert_eq!(requests, 1);
+        assert_eq!(
+            tokens, 812_000,
+            "the provider's actual input spend must be charged in full"
+        );
+
+        // Only the learned margin is capped, at 3x, so it cannot lock out text forever.
         assert_eq!(governor.observed_ratio(&key), MAX_OBSERVED_RATIO);
 
-        // At the capped ratio, a 24K text estimate reserves 24_000 * 3 = 72K, which fits
-        // inside 250K — the lane is still usable for text.
-        let text_ticket = governor
+        // The vision spend fills the 250K window, so an immediate same-window text request
+        // is correctly refused on the token axis (the account really is that full this
+        // minute) — the overflow is real, not an artifact to hide.
+        let throttled = governor
             .reserve_with_margin_at(&key, limits, AdmissionMargin::NONE, 24_000, instant(1))
-            .expect("a text request still fits after the vision outlier")
+            .expect_err("the window is genuinely full after 812K of real spend");
+        assert!(matches!(throttled, PacingError::Throttled(_)));
+
+        // One minute later the spend has aged out of the window and the margin has decayed a
+        // little; the lane serves text again. The margin is bounded to 3x, so 24K reserves at
+        // most 72K, far inside 250K.
+        let text_ticket = governor
+            .reserve_with_margin_at(&key, limits, AdmissionMargin::NONE, 24_000, instant(61))
+            .expect("the lane serves text after the window ages out")
             .expect("paced");
         governor.release(&text_ticket);
 
-        // After the window expires, the lane is usable again for a moderate request.
+        // A moderate 80K request also fits once the window is clear.
         let fresh_ticket = governor
             .reserve_with_margin_at(&key, limits, AdmissionMargin::NONE, 80_000, instant(120))
             .expect("the lane is usable again after the window ages out")
             .expect("paced");
         governor.release(&fresh_ticket);
+    }
+
+    /// The margin really does decay: after several half-lives the 3x cap is gone even with no
+    /// successful request in between, because admission itself decays on the clock.
+    #[test]
+    fn a_capped_margin_decays_to_the_floor_when_admission_never_succeeds() {
+        let governor = QuotaGovernor::new();
+        let key = governor_key("m");
+        let limits = minute_limits(None, Some(250_000));
+        let ticket = governor
+            .reserve_with_margin_at(&key, limits, AdmissionMargin::NONE, 20_000, instant(0))
+            .expect("fits")
+            .expect("paced");
+        governor.reconcile_at(&ticket, 800_000, instant(0));
+        assert_eq!(governor.observed_ratio(&key), MAX_OBSERVED_RATIO);
+
+        // Repeated admissions each decay the margin without a completion in between; there is
+        // no double-compounding because each read advances the baseline. After enough
+        // half-lives the margin is back at the floor with no traffic required.
+        let mut t = 0;
+        for _ in 0..40 {
+            t += 600; // one half-life at a time
+            let _ = governor.reserve_with_margin_at(
+                &key,
+                limits,
+                AdmissionMargin::NONE,
+                1_000,
+                instant(t),
+            );
+            let _ = governor.used(&key, instant(t));
+        }
+        assert_eq!(
+            governor.observed_ratio_at(&key, instant(t)),
+            1_000,
+            "forty half-lives of idle admission decay the cap back to 1.0"
+        );
     }
 
     /// The static ceiling used by the pre-dispatch filter is the exact inverse of `apply`.

@@ -644,6 +644,9 @@ fn normalized_stream_error(chunks: &[LlmResponseChunk]) -> Option<LlmClientError
         LlmResponseChunk::StreamError { message } => Some(LlmClientError::UpstreamHttp {
             status: StatusCode::BAD_GATEWAY,
             body: message.clone(),
+            // This 502 is synthesized from an in-band stream failure, not from an upstream
+            // HTTP response, so there is no Retry-After for the caller to honour.
+            retry_after_secs: None,
         }),
         _ => None,
     })

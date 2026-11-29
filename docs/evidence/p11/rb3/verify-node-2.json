@@ -1,0 +1,16 @@
+{
+ "node_id": "turnstone-node-2",
+ "storage": "PostgreSQLBackend",
+ "stored_raw": "\"https://switchyard-vm.tailc8ef7b.ts.net\"",
+ "config_store_value": "https://switchyard-vm.tailc8ef7b.ts.net",
+ "origins_in_force": [
+  "https://switchyard-vm.tailc8ef7b.ts.net:443"
+ ],
+ "count": 1,
+ "suppression": {
+  "https://switchyard-vm.tailc8ef7b.ts.net": true,
+  "https://switchyard-vm.tailc8ef7b.ts.net/v1": true,
+  "https://switchyard-vm.tailc8ef7b.ts.net/v1/rerank": true
+ },
+ "distinct_base_urls": 9
+}

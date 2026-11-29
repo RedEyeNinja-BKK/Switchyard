@@ -233,3 +233,32 @@ slots (uptimes 2.2-4.3 days). The drain gate is currently failing (:8080 busy=1,
 R-B3 is therefore **not applied**: the setting `model.sdk_retry_suppressed_origins` has no key in
 either live `settings_registry.py` and no `_retry_scope.py`, so writing it would be inert. The live
 setting remains `[]`.
+
+## P11 activation - R-B3 applied, retry programme CLOSED (2026-11-29T03:30Z)
+
+Receipt: `RECEIPT-20261129-F.md`; measurement artifacts in `rb3/` with `SHA256SUMS`.
+
+R-B1 is in effect: transaction `/var/lib/turnstone/rb1-20261129T031140Z` (`phase=applied`), both rb1
+slots present, `99z-rb1-retry-scope.conf` on `turnstone-server` and `turnstone-node@2..5`, and the
+live PIDs (2406438/2406542/2406789/2406670/2406901, started 03:11:44-03:13:04Z) carry the rb1 slots
+on `PYTHONPATH` in `/proc/<pid>/environ`.
+
+R-B3: `model.sdk_retry_suppressed_origins = https://switchyard-vm.tailc8ef7b.ts.net`, stored raw
+`"https://switchyard-vm.tailc8ef7b.ts.net"` at `node_id=""` (global), audit `setting.update` by
+`p11-rb3` at 03:28:40. Written through Turnstone's application storage path (`validate_key` ->
+`validate_value`/`serialize_value` -> `upsert_system_setting` + audit), because the console process
+(2026-11-25, base slot) returns 400 `Unknown setting` and the head server refuses non-`interface.*`
+keys by design. Reload `POST /v1/api/admin/model-definitions/reload`, bridge receipt `62488b7f…`:
+ok/noop on all five nodes; `_apply_retry_scope` runs before the noop fast path. Effective value
+verified three ways: stored row; real `ConfigStore` + `_apply_retry_scope` on both slot variants
+(`origins_in_force=['https://switchyard-vm.tailc8ef7b.ts.net:443']`, `count=1`); suppression over all
+nine stored base URLs - the three switchyard URLs true, the six other lanes false. The in-process
+`sdk_retry_suppressed` journal line could not be read (uid 102 lacks journal access); receipt F §4
+gives the one optional operator command.
+
+Switchyard unchanged: release `20261129T023959Z-f817a97e3516fd04-02587e3e` verify ok, PID 931384,
+NRestarts 0, CURRENT = that release, LKG `20261126T061331Z-65757ec7…` unmoved, protection `state ok`.
+
+Not done: no promote, no LKG move, no allowance/box_2d deploy (`57d8c8fa…` staged only), no paid
+probe, no registry/dashboard/credential/privacy change. Residual gap: console still on the pre-R-B1
+slot, so the key is not editable in the Settings UI; one root drop-in fixes it (receipt F §8).

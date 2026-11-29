@@ -1,0 +1,18 @@
+release          20261129T023959Z-f817a97e3516fd04-02587e3e stored
+  binary    f817a97e3516fd04c642435ad2005a4d8d2fba5357f6bef4f128ec5003c8c4de  ok
+  manifest  02587e3ef974b2c1a62593b5256039eb62b9cdcfc26b7fbfba314a6cba485145  ok
+  service   healthy
+---current
+20261129T023959Z-f817a97e3516fd04-02587e3e
+---lkg
+20261126T061331Z-65757ec7aaa51166-737a6887
+---exe_sha256
+f817a97e3516fd04c642435ad2005a4d8d2fba5357f6bef4f128ec5003c8c4de
+---service
+931384 0 active 
+---health
+{"status":"ok"}
+---protection_head
+registry  /var/lib/switchyard/releases/PROTECTED
+state     ok
+protected 20 id(s)

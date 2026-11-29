@@ -1,0 +1,17 @@
+{
+ "count": 1,
+ "origins_in_force": [
+  "https://switchyard-vm.tailc8ef7b.ts.net:443"
+ ],
+ "suppression": {
+  "http://htpc-wsl.tailc8ef7b.ts.net:8889/v1": false,
+  "https://api.deepseek.com": false,
+  "https://api.openai.com/v1": false,
+  "https://openrouter.ai/api/v1": false,
+  "https://reninja.tailc8ef7b.ts.net:8446/v1": false,
+  "https://switchyard-vm.tailc8ef7b.ts.net": true,
+  "https://switchyard-vm.tailc8ef7b.ts.net/v1": true,
+  "https://switchyard-vm.tailc8ef7b.ts.net/v1/rerank": true,
+  "https://thaillm.or.th/api/v1": false
+ }
+}

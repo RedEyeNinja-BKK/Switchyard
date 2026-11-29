@@ -88,6 +88,7 @@ fn tool_call_turn() -> Response {
             outputs: vec![ResponseOutput {
                 role: Role::Assistant,
                 content: vec![ContentBlock::ToolCall(ToolCall {
+                    provider_state: None,
                     id: "t1".to_string(),
                     name: "bash".to_string(),
                     arguments: serde_json::json!({}),
@@ -720,6 +721,7 @@ async fn fail_open_logs_redact_the_upstream_error_body() {
                 Err(LlmClientError::UpstreamHttp {
                     status: http::StatusCode::INTERNAL_SERVER_ERROR,
                     body: format!("{MARKER}: validation failed"),
+                    retry_after_secs: None,
                 })
             } else {
                 Ok(reply("done"))
@@ -921,6 +923,7 @@ async fn pattern_trigger_matches_on_tool_call_turns() {
                         text: "task_complete: true".to_string(),
                     },
                     ContentBlock::ToolCall(ToolCall {
+                        provider_state: None,
                         id: "t1".to_string(),
                         name: "bash".to_string(),
                         arguments: serde_json::json!({}),

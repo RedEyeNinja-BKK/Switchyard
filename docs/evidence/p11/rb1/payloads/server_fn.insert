@@ -1,0 +1,17 @@
+def _apply_retry_scope(config_store: Any) -> int:
+    """Apply the declared router origins; returns how many are in force.
+
+    An SDK client consumes its retry policy at construction, so the declaration
+    has to be in force *before* a client is built. There are exactly two such
+    moments: boot, and the model reload that precedes every client rebuild. Both
+    go through this one function so the two paths cannot drift, and so the
+    behaviour is testable without starting a server.
+    """
+    from turnstone.core.providers import _retry_scope
+
+    count = _retry_scope.configure_from_settings(config_store)
+    if count:
+        log.info("sdk_retry_suppressed", origins=_retry_scope.described(), count=count)
+    return count
+
+

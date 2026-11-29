@@ -100,12 +100,17 @@ impl RunnerError {
                 None,
                 None,
             ),
-            // A capability no eligible route can satisfy, and a conflicting provider state
-            // claim, are both decided against the request rather than the deployment.
+            // A capability no eligible route can satisfy, a conflicting provider state
+            // claim, and a pre-egress refusal are all decided against the request rather
+            // than the deployment: the caller can change what it sends or how it clears it.
+            // A held model is the same class for a different reason — the alias exists, the
+            // provider withdrew it, and the caller's remedy is to choose another name — so it
+            // is classified here rather than as an algorithm fault to be retried.
             Self::UnknownRouteModel(_)
             | Self::IncompatibleCallerFormat(_)
             | Self::AuxiliaryUnsupported
             | Self::UnsupportedCapability { .. }
+            | Self::Held { .. }
             | Self::StateConflict(_) => summary(
                 RouteErrorKind::InvalidRequest,
                 RouteErrorPhase::BeforeResponse,
@@ -151,6 +156,9 @@ fn client_error_summary(
             (RouteErrorKind::ContextWindowExceeded, None)
         }
         LlmClientError::TemporarilyUnavailable => (RouteErrorKind::TemporarilyUnavailable, None),
+        // Same route-level kind, so escalation and sibling selection are untouched; the
+        // difference is carried on the error itself, not in the recovery decision.
+        LlmClientError::CoolingDown { .. } => (RouteErrorKind::TemporarilyUnavailable, None),
         LlmClientError::Timeout { .. } | LlmClientError::AttemptTimeout { .. } => {
             (RouteErrorKind::Timeout, None)
         }
@@ -194,6 +202,7 @@ mod tests {
             source: LlmClientError::UpstreamHttp {
                 status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
                 body: format!("upstream response: {SECRET}"),
+                retry_after_secs: None,
             },
         });
 

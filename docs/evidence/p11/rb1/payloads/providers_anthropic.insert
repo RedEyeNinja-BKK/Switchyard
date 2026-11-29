@@ -1,0 +1,7 @@
+        # Same contract, and the same scope, as the OpenAI arm: suppression applies
+        # to a declared router origin because that upstream states its interval and
+        # Turnstone paces the next attempt itself. A direct Anthropic lane keeps the
+        # SDK's default retry behaviour. The condition mirrors the OpenAI arm so the
+        # two wire families cannot drift apart.
+        if _retry_scope.suppresses(base_url):
+            kwargs["max_retries"] = 0

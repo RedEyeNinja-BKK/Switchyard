@@ -179,10 +179,65 @@ package-name and one identifier test. The integration branch adds 21 passing Pyt
 and changes no failure identity.
 
 Not covered: `tests/test_libsy_minimal_bindings.py` cannot be collected without the built
-native extension, and the quota-isolation branch of `release_validate.py` cannot run here
-(`setpriv: setgroups failed: Operation not permitted` — the build environment lacks
-`CAP_SETGID`). The deployable path must therefore still be validated on the production host
-at deploy time; this record does not substitute for that.
+native extension.
+
+*Superseded 2026-11-29:* this paragraph originally recorded that the quota-isolation branch
+of `release_validate.py` could not run on the build host (`setpriv: setgroups failed:
+Operation not permitted`). It was subsequently exercised on the production host, against
+production state, without modifying it — section 6a.
+
+## 6a. Host-side validation of the quota-isolation branch
+
+Run on `switchyard-vm`, as root, with the validator staged as root-owned code rather than
+executed from an agent-writable path:
+
+```
+/var/tmp/qseam-root/                  root:root 0700
+  release_validate.py                 root:root 0555   sha256 19670d34cec74be5…
+```
+
+The staged file is byte-identical to `scripts/release/release_validate.py` in this branch
+(`19670d34…`), so the code exercised is the code under review.
+
+Full deployable path — deployed binary, deployed manifest, the unit's four environment
+files, no `--command` seam:
+
+```
+release_validate.py --binary /var/lib/switchyard/releases/CURRENT/switchyard-server
+                    --manifest /var/lib/switchyard/releases/CURRENT/routes.toml
+                    --env-file /etc/switchyard/secrets/providers.env
+                    --env-file /var/lib/switchyard/oauth/switchyard-openai.env
+                    --env-file /etc/switchyard-gemini-secrets/gemini.env
+                    --env-file /etc/switchyard-gemini-secrets/stephen.env
+
+candidate validates: server OK: ST_Free, ST_Gemini_Free, ST_Paid, …
+P9 PASS direct=55 qualified=55 failures=0 manifest_sha256=02587e3e… checker_sha256=72838c34…
+quota: isolated tmpfs over /var/lib/switchyard/quota; 72 existing counter(s) opened
+       read-write as switchyard(999):switchyard(988)
+exit 0
+```
+
+Production quota state, censused before and after by owner:group, mode, size and name:
+
+```
+before  72 entries      after  72 entries      diff  empty
+service switchyard-neutral-green.service        active
+```
+
+Controls, same host, scratch state directory only:
+
+| Control | Result |
+| --- | --- |
+| State directory owned by root | refused, exit 1: "owned by root; the accounting files must belong to the account the service runs as" |
+| Child writes a file into the state directory inside the namespace | write visible to the child, **absent from the host directory afterwards** — the tmpfs discards it |
+| Post-run re-read of the state directory | no root-owned file, so the isolation-held check passes rather than fires |
+
+One observation, not a defect: an unprivileged invocation refuses earlier than the namespace
+step, in the identity probe (`setpriv: setgroups failed: Operation not permitted`), and the
+message then blames directory ownership with a `chown` repair suggestion. The refusal is
+correct and fail-closed; only the diagnosis is imprecise for a caller that was never going
+to be allowed to switch identity. The validator is a root-run deploy tool, so this is
+outside its contract rather than a bug in it.
 
 ## 7. Defect found while verifying (pre-existing, not introduced here)
 

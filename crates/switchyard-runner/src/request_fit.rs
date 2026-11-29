@@ -937,6 +937,12 @@ pub fn estimate_input_tokens(body: &Value) -> u64 {
     /// keeps under-estimates, which the provider discovers after dispatch. The first is the
     /// failure this gate is allowed to make, so siblings are counted.
     fn walk_media_field(key: &str, value: &Value, acc: &mut u64) {
+        // A payload string on `image_url`/`source` (e.g. `input_image` with a bare string
+        // `image_url`) is the picture itself, already covered by IMAGE_TOKENS — not prose to
+        // count as text.
+        if matches!(key, "image_url" | "source") && is_payload_leaf(key, value) {
+            return;
+        }
         match value {
             Value::Object(object) if matches!(key, "image_url" | "source") => {
                 for (inner, child) in object {
@@ -945,7 +951,6 @@ pub fn estimate_input_tokens(body: &Value) -> u64 {
                     }
                 }
             }
-            _ if is_payload_leaf(key, value) => {}
             _ => walk(value, acc, Slot::Data),
         }
     }
@@ -2272,6 +2277,7 @@ mod tests {
             ]}),
         ] {
             let estimate = estimate_input_tokens(&body);
+            // Image charge only: payload is not charged as text inside an image part.
             assert!(
                 (IMAGE_TOKENS..6_000).contains(&estimate),
                 "a genuine part costs one image charge and not its payload: {estimate}"

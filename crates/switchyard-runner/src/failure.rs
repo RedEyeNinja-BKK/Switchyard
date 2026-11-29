@@ -202,6 +202,7 @@ mod tests {
             source: LlmClientError::UpstreamHttp {
                 status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
                 body: format!("upstream response: {SECRET}"),
+                retry_after_secs: None,
             },
         });
 

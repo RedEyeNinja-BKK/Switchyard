@@ -454,12 +454,12 @@ impl TranslatingLlmClient {
             && let Err(error) = &result
             && rests_the_model(error)
             && !(backend.is_forwarding_auth()
-                && matches!(error, LlmClientError::UpstreamHttp { status, .. } if *status == StatusCode::TOO_MANY_REQUESTS))
+                && matches!(error, LlmClientError::UpstreamHttp { status, retry_after_secs: _, .. } if *status == StatusCode::TOO_MANY_REQUESTS))
         {
             let deadline = duration_millis(self.cooldown_epoch.elapsed().saturating_add(cooldown));
             if let Some(status) = self.cooldown_status.get(&key) {
                 let observed = match error {
-                    LlmClientError::UpstreamHttp { status, .. } => status.as_u16(),
+                    LlmClientError::UpstreamHttp { status, retry_after_secs: _, .. } => status.as_u16(),
                     _ => 0,
                 };
                 status.store(u32::from(observed), Ordering::Relaxed);
@@ -1311,7 +1311,7 @@ fn is_documented_billing_limit(body: &str) -> bool {
 }
 
 pub(crate) fn is_account_wide_quota(source: &LlmClientError) -> bool {
-    let LlmClientError::UpstreamHttp { status, body, .. } = source else {
+    let LlmClientError::UpstreamHttp { status, body, retry_after_secs: _, .. } = source else {
         return false;
     };
     let limit_source = serde_json::from_str::<serde_json::Value>(body)
@@ -1385,7 +1385,7 @@ fn rests_the_model(error: &LlmClientError) -> bool {
         return true;
     }
     match error {
-        LlmClientError::UpstreamHttp { status, body, .. } => {
+        LlmClientError::UpstreamHttp { status, body, retry_after_secs: _, .. } => {
             crate::google::parse(Some(status.as_u16()), body)
                 .is_some_and(|error| error.recovery().cool_down_model)
         }
@@ -1497,7 +1497,7 @@ fn is_transient_failure(error: &LlmClientError) -> bool {
         // The feature is missing from the target, not from the attempt: sending it again,
         // or to a sibling on the same wire format, cannot add it.
         LlmClientError::UnsupportedFeature { .. } => false,
-        LlmClientError::UpstreamHttp { status, body, .. } => {
+        LlmClientError::UpstreamHttp { status, body, retry_after_secs: _, .. } => {
             if status.is_server_error() && is_masked_permanent_failure(body) {
                 return false;
             }
@@ -2301,6 +2301,7 @@ mod tests {
     #[test]
     fn a_google_daily_quota_is_not_retried_but_its_window_throttle_is() {
         let error = |status: u16, body: &str| LlmClientError::UpstreamHttp {
+        retry_after_secs: None,
             status: StatusCode::from_u16(status).expect("status"),
             body: body.to_string(),
         };
@@ -3042,7 +3043,7 @@ mod tests {
                 first,
                 Err(LlmClientError::UpstreamHttp {
                     status: StatusCode::SERVICE_UNAVAILABLE,
-                    ..
+                    retry_after_secs: _, ..
                 })
             ),
             "the caller sees the provider's own 503"
@@ -3098,6 +3099,7 @@ mod tests {
     #[test]
     fn only_a_model_that_needs_resting_is_rested() {
         let call = |status: u16, body: &str| LlmClientError::UpstreamHttp {
+        retry_after_secs: None,
             status: StatusCode::from_u16(status).expect("status"),
             body: body.to_string(),
         };
@@ -4317,7 +4319,7 @@ mod tests {
             error,
             LlmClientError::UpstreamHttp {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
-                ..
+                retry_after_secs: _, ..
             }
         ));
         Ok(())
@@ -4381,7 +4383,8 @@ mod tests {
             error,
             LlmClientError::UpstreamHttp {
                 status: StatusCode::UNAUTHORIZED,
-                body
+                body,
+                retry_after_secs: _
             } if body == "invalid key"
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -4434,7 +4437,7 @@ mod tests {
                         result,
                         Err(LlmClientError::UpstreamHttp {
                             status: StatusCode::TOO_MANY_REQUESTS,
-                            ..
+                            retry_after_secs: _, ..
                         })
                     ));
                 }
@@ -4472,7 +4475,8 @@ mod tests {
             error,
             LlmClientError::UpstreamHttp {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
-                body
+                body,
+                retry_after_secs: _
             } if body == "attempt 3"
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -4848,6 +4852,7 @@ mod tests {
                 error: LlmClientError::UpstreamHttp {
                     status,
                     body: String::new(),
+                    retry_after_secs: None,
                 },
                 status: Some(status),
                 retry_after: None,
@@ -4865,6 +4870,7 @@ mod tests {
                 error: LlmClientError::UpstreamHttp {
                     status,
                     body: String::new(),
+                    retry_after_secs: None,
                 },
                 status: Some(status),
                 retry_after: None,
@@ -4909,6 +4915,7 @@ mod tests {
             error: LlmClientError::UpstreamHttp {
                 status,
                 body: body.to_string(),
+                retry_after_secs: None,
             },
             status: Some(status),
             retry_after: None,
@@ -4993,6 +5000,7 @@ mod tests {
             error: LlmClientError::UpstreamHttp {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 body: body.to_string(),
+                retry_after_secs: None,
             },
             status: Some(StatusCode::INTERNAL_SERVER_ERROR),
             retry_after: None,
@@ -5044,7 +5052,7 @@ mod tests {
             Err(error) => error,
         };
 
-        let LlmClientError::UpstreamHttp { status, body, .. } = &error else {
+        let LlmClientError::UpstreamHttp { status, body, retry_after_secs: _, .. } = &error else {
             panic!("expected an upstream HTTP error, got {error:?}");
         };
         assert_eq!(*status, StatusCode::BAD_REQUEST);
@@ -5094,7 +5102,7 @@ mod tests {
             Err(error) => error,
         };
 
-        let LlmClientError::UpstreamHttp { body, .. } = &error else {
+        let LlmClientError::UpstreamHttp { body, retry_after_secs: _, .. } = &error else {
             panic!("expected an upstream HTTP error, got {error:?}");
         };
         assert!(
@@ -5132,7 +5140,7 @@ mod tests {
             Err(error) => error,
         };
 
-        let LlmClientError::UpstreamHttp { body, .. } = &error else {
+        let LlmClientError::UpstreamHttp { body, retry_after_secs: _, .. } = &error else {
             panic!("expected an upstream HTTP error, got {error:?}");
         };
         assert!(
@@ -5176,6 +5184,7 @@ mod tests {
                 LlmClientError::UpstreamHttp {
                     status: StatusCode::BAD_REQUEST,
                     body: body.to_string(),
+                    retry_after_secs: None,
                 },
             );
             crate::run::failure_class(&error)
@@ -5407,6 +5416,7 @@ mod tests {
             error: LlmClientError::UpstreamHttp {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 body: body.to_string(),
+                retry_after_secs: None,
             },
             status: Some(StatusCode::TOO_MANY_REQUESTS),
             retry_after: None,
@@ -5437,6 +5447,7 @@ mod tests {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 body: r#"{"error":{"metadata":{"limit_source":"openrouter_free_tier_daily"}}}"#
                     .to_string(),
+                retry_after_secs: None,
             },
             status: Some(StatusCode::SERVICE_UNAVAILABLE),
             retry_after: None,
@@ -5463,6 +5474,7 @@ mod tests {
             error: LlmClientError::UpstreamHttp {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 body: body.to_string(),
+                retry_after_secs: None,
             },
             status: Some(StatusCode::TOO_MANY_REQUESTS),
             retry_after: None,
@@ -5520,6 +5532,7 @@ mod tests {
             error: LlmClientError::UpstreamHttp {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 body: body.to_string(),
+                retry_after_secs: None,
             },
             status: Some(StatusCode::TOO_MANY_REQUESTS),
             retry_after: None,
@@ -5652,6 +5665,7 @@ mod tests {
         let LlmClientError::UpstreamHttp {
             status,
             body: actual,
+            retry_after_secs: None,
         } = error
         else {
             panic!("expected the upstream HTTP error, got {error:?}");
@@ -5820,7 +5834,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hello"}]
         });
 
-        let Err(LlmClientError::UpstreamHttp { body, .. }) = client
+        let Err(LlmClientError::UpstreamHttp { body, retry_after_secs: _, .. }) = client
             .call_rewrite_model_raw(
                 raw,
                 Some(headers),

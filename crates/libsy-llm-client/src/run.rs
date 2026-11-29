@@ -623,7 +623,7 @@ impl FailureClass {
 fn is_retired_minimax_free(error: &LibsyError) -> bool {
     let LibsyError::ClientCall {
         target,
-        source: LlmClientError::UpstreamHttp { status, body, .. },
+        source: LlmClientError::UpstreamHttp { status, body, retry_after_secs: _, .. },
     } = error
     else {
         return false;
@@ -657,7 +657,7 @@ fn is_retired_minimax_free(error: &LibsyError) -> bool {
 /// predicate lives in `client.rs`: two decision layers (candidate fallback and
 /// whole-route composition) must reach the same verdict.
 pub(crate) fn is_retired_model(error: &LlmClientError) -> bool {
-    let LlmClientError::UpstreamHttp { status, body, .. } = error else {
+    let LlmClientError::UpstreamHttp { status, body, retry_after_secs: _, .. } = error else {
         return false;
     };
     if *status != StatusCode::NOT_FOUND {
@@ -717,7 +717,7 @@ fn credential_scoped_stop(error: &LibsyError) -> bool {
         source,
         LlmClientError::UpstreamHttp {
             status: StatusCode::UNAUTHORIZED,
-            ..
+            retry_after_secs: _, ..
         }
     ) {
         return true;
@@ -729,7 +729,7 @@ fn credential_scoped_stop(error: &LibsyError) -> bool {
     }
     // Google names the scope of its own stops, so its verdict decides: a stop that keeps
     // the outcome is about the request and stays terminal.
-    if let LlmClientError::UpstreamHttp { status, body, .. } = source
+    if let LlmClientError::UpstreamHttp { status, body, retry_after_secs: _, .. } = source
         && let Some(google) = crate::google::parse(Some(status.as_u16()), body)
     {
         let recovery = google.recovery();
@@ -967,7 +967,7 @@ fn provider_reason_of(
         return (None, None);
     };
     match source {
-        LlmClientError::UpstreamHttp { status, body, .. } => {
+        LlmClientError::UpstreamHttp { status, body, retry_after_secs: _, .. } => {
             let (reason, scope) =
                 crate::provider_reason::classify_with_scope(status.as_u16(), body);
             (Some(reason), Some(scope))
@@ -1006,7 +1006,7 @@ pub fn credential_block(error: &LibsyError) -> Option<(CredentialBlockKind, Stri
     // which would leave a per-model exhaustion both unrecorded and fatal to a mixed pool:
     // unrecorded because no block is produced, fatal because a composite with
     // `cross_on = "credential_block"` treats "no block" as terminal and returns.
-    let LlmClientError::UpstreamHttp { status, body, .. } = source else {
+    let LlmClientError::UpstreamHttp { status, body, retry_after_secs: _, .. } = source else {
         return None;
     };
     // The block kind is the provider's typed reason and scope rather than a second reading of
@@ -1040,7 +1040,7 @@ pub fn credential_block(error: &LibsyError) -> Option<(CredentialBlockKind, Stri
     match source {
         LlmClientError::UpstreamHttp {
             status: StatusCode::UNAUTHORIZED,
-            ..
+            retry_after_secs: _, ..
         } => Some((CredentialBlockKind::Unauthorized, target)),
         _ => None,
     }
@@ -1135,7 +1135,7 @@ pub fn failure_class(error: &LibsyError) -> FailureClass {
         // the target is resting, so a composite may still advance to a sibling. The interval
         // is published to the caller; it is not a reason to sleep inside the router.
         LlmClientError::CoolingDown { .. } => FailureClass::TemporarilyUnavailable,
-        LlmClientError::UpstreamHttp { status, body, .. } => match *status {
+        LlmClientError::UpstreamHttp { status, body, retry_after_secs: _, .. } => match *status {
             // Google names its condition in the body, and the name decides more than the
             // status: a 429 is a throttle or a spent daily quota, a 400 is an adapter defect
             // or a content block. Diagnosis stays a pure mapping; what may be retried or
@@ -1267,7 +1267,7 @@ fn fallback_reason(error: &LibsyError) -> Option<RoutingFallbackReason> {
     // policy block, a malformed tool call - is an answer, so handing it to another provider
     // would be evading it rather than serving the caller. A quota scoped to one model is
     // neither: its siblings on the same credential still have their own budget.
-    if let LlmClientError::UpstreamHttp { status, body, .. } = source
+    if let LlmClientError::UpstreamHttp { status, body, retry_after_secs: _, .. } = source
         && let Some(google) = crate::google::parse(Some(status.as_u16()), body)
     {
         let recovery = google.recovery();
@@ -1295,7 +1295,7 @@ fn fallback_reason(error: &LibsyError) -> Option<RoutingFallbackReason> {
         }
         // A policy denial can be specific to one provider. Preserve its HTTP
         // error, but allow another candidate to serve the request.
-        LlmClientError::UpstreamHttp { status, body, .. }
+        LlmClientError::UpstreamHttp { status, body, retry_after_secs: _, .. }
             if *status == StatusCode::BAD_REQUEST
                 && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
                     value["error"]["code"].as_str() == Some("content_policy_violation")
@@ -1312,12 +1312,12 @@ fn fallback_reason(error: &LibsyError) -> Option<RoutingFallbackReason> {
         // by policy, so that leg can never accept the replay; declaring
         // `tool_call_replay = false` keeps it out of the dispatch, and this arm keeps an
         // undeclared target from ending the route with a 400.
-        LlmClientError::UpstreamHttp { status, body, .. }
+        LlmClientError::UpstreamHttp { status, body, retry_after_secs: _, .. }
             if *status == StatusCode::BAD_REQUEST && missing_reasoning_replay(body) =>
         {
             Some(RoutingFallbackReason::Unavailable)
         }
-        LlmClientError::UpstreamHttp { status, .. }
+        LlmClientError::UpstreamHttp { status, retry_after_secs: _, .. }
             if matches!(
                 *status,
                 StatusCode::FORBIDDEN | StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
@@ -2192,6 +2192,7 @@ mod tests {
                 LlmClientError::UpstreamHttp {
                     status: StatusCode::from_u16(status).expect("status"),
                     body: body.to_string(),
+                    retry_after_secs: None,
                 },
             )
         };
@@ -2382,10 +2383,12 @@ mod tests {
                     FirstOutcome::ContentPolicy => Err(LlmClientError::UpstreamHttp {
                         status: StatusCode::BAD_REQUEST,
                         body: r#"{"error":{"code":"content_policy_violation","message":"request blocked by content policy","type":"invalid_request_error"},"metadata":{"documentation_section":"context window"}}"#.to_string(),
+                        retry_after_secs: None,
                     }),
                     FirstOutcome::Unauthorized => Err(LlmClientError::UpstreamHttp {
                         status: StatusCode::UNAUTHORIZED,
                         body: "unauthorized".to_string(),
+                        retry_after_secs: None,
                     }),
                     FirstOutcome::AttemptTimeout => Err(LlmClientError::AttemptTimeout {
                         source: std::io::Error::new(
@@ -2397,6 +2400,7 @@ mod tests {
                     FirstOutcome::ServerError => Err(LlmClientError::UpstreamHttp {
                         status: StatusCode::SERVICE_UNAVAILABLE,
                         body: "upstream unavailable".to_string(),
+                        retry_after_secs: None,
                     }),
                     FirstOutcome::TerminalTimeout => Err(LlmClientError::Timeout {
                         source: std::io::Error::new(
@@ -3547,6 +3551,7 @@ mod tests {
                     "user_id": "user_x"
                 })
                 .to_string(),
+                retry_after_secs: None,
             },
         );
         assert_eq!(
@@ -3580,6 +3585,7 @@ mod tests {
                     }
                 })
                 .to_string(),
+                retry_after_secs: None,
             },
         );
         assert_eq!(fallback_reason(&filtered), None, "{filtered:?}");
@@ -3597,6 +3603,7 @@ mod tests {
                 LlmClientError::UpstreamHttp {
                     status: StatusCode::NOT_FOUND,
                     body: body.to_string(),
+                    retry_after_secs: None,
                 },
             );
             assert_eq!(fallback_reason(&error), None, "{body:?}");
@@ -3612,6 +3619,7 @@ mod tests {
             LlmClientError::UpstreamHttp {
                 status: StatusCode::NOT_FOUND,
                 body: r#"{"error":{"message":"The free launch period for MiniMax M3.1 Flash ended on Oct 22, 2026. The `:free` variant has been retired; use `minimax/minimax-m3.1-flash` (list price) instead.","type":"upstream_error"}}"#.to_string(),
+                retry_after_secs: None,
             },
         );
         assert_eq!(
@@ -3657,6 +3665,7 @@ mod tests {
                 LlmClientError::UpstreamHttp {
                     status: StatusCode::NOT_FOUND,
                     body: error_body.to_string(),
+                    retry_after_secs: None,
                 },
             );
             assert_eq!(
@@ -3697,6 +3706,7 @@ mod tests {
                 fallback_reason(&error(LlmClientError::UpstreamHttp {
                     status,
                     body: "failed".to_string(),
+                    retry_after_secs: None,
                 })),
                 Some(RoutingFallbackReason::Unavailable)
             );
@@ -3717,6 +3727,7 @@ mod tests {
                 fallback_reason(&error(LlmClientError::UpstreamHttp {
                     status: StatusCode::BAD_REQUEST,
                     body: body.to_string(),
+                    retry_after_secs: None,
                 })),
                 expected,
                 "{body}"
@@ -3734,6 +3745,7 @@ mod tests {
                 fallback_reason(&error(LlmClientError::UpstreamHttp {
                     status,
                     body: "failed".to_string(),
+                    retry_after_secs: None,
                 })),
                 None
             );
@@ -3754,6 +3766,7 @@ mod tests {
                 LlmClientError::UpstreamHttp {
                     status: StatusCode::BAD_REQUEST,
                     body: body.to_string(),
+                    retry_after_secs: None,
                 },
             )
         };
@@ -3808,7 +3821,7 @@ mod tests {
             Err(LibsyError::ClientCall {
                 source: LlmClientError::UpstreamHttp {
                     status: StatusCode::UNAUTHORIZED,
-                    ..
+                    retry_after_secs: _, ..
                 },
                 ..
             })
@@ -4043,7 +4056,7 @@ mod tests {
                 source,
                 LlmClientError::UpstreamHttp {
                     status: StatusCode::SERVICE_UNAVAILABLE,
-                    ..
+                    retry_after_secs: _, ..
                 }
             )),
             Ok(_) => panic!("expected the owner's own error, got a success"),
@@ -4272,7 +4285,7 @@ mod tests {
             matches!(
                 error,
                 LibsyError::ClientCall {
-                    source: LlmClientError::UpstreamHttp { status, .. },
+                    source: LlmClientError::UpstreamHttp { status, retry_after_secs: _, .. },
                     ..
                 } if *status == StatusCode::TOO_MANY_REQUESTS
             )
@@ -4671,6 +4684,7 @@ mod account_quota_tests {
             LlmClientError::UpstreamHttp {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 body: body.to_string(),
+                retry_after_secs: None,
             },
         )
     }
@@ -4815,6 +4829,7 @@ mod account_quota_tests {
             LlmClientError::UpstreamHttp {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 body: model_scoped.to_string(),
+                retry_after_secs: None,
             },
         );
         let (kind, slug) = credential_block(&error).expect("a daily quota carries a block");
@@ -4847,6 +4862,7 @@ mod account_quota_tests {
             LlmClientError::UpstreamHttp {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 body: project_scoped.to_string(),
+                retry_after_secs: None,
             },
         );
         let (kind, _) = credential_block(&error).expect("a project quota carries a block");
@@ -4900,6 +4916,7 @@ mod account_quota_tests {
             LlmClientError::UpstreamHttp {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 body: body.to_string(),
+                retry_after_secs: None,
             },
         );
         assert_eq!(failure_class(&error), FailureClass::Server);
@@ -4922,6 +4939,7 @@ mod account_quota_tests {
                 LlmClientError::UpstreamHttp {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
                     body: body.to_string(),
+                    retry_after_secs: None,
                 },
             )
         };
@@ -4996,6 +5014,7 @@ mod account_quota_tests {
                 status: StatusCode::PAYMENT_REQUIRED,
                 body: json!({"error": {"message": "Insufficient credits", "code": 402}})
                     .to_string(),
+                retry_after_secs: None,
             },
         );
         let (kind, slug) = credential_block(&payment).expect("402 carries a credential block");
@@ -5020,6 +5039,7 @@ mod account_quota_tests {
                               "metadata": {"limit_source": "credits"}}
                 })
                 .to_string(),
+                retry_after_secs: None,
             },
         );
         let (kind, _) = credential_block(&budgeted).expect("budget 403 carries a block");
@@ -5035,6 +5055,7 @@ mod account_quota_tests {
             LlmClientError::UpstreamHttp {
                 status: StatusCode::UNAUTHORIZED,
                 body: json!({"error": {"message": "No auth credentials found"}}).to_string(),
+                retry_after_secs: None,
             },
         );
         let (kind, slug) = credential_block(&error).expect("the 401 carries a credential block");
@@ -5067,6 +5088,7 @@ mod account_quota_tests {
                 LlmClientError::UpstreamHttp {
                     status: StatusCode::FORBIDDEN,
                     body: json!({"error": {"message": "moderation"}}).to_string(),
+                    retry_after_secs: None,
                 },
             ),
             LibsyError::client_call(
@@ -5074,6 +5096,7 @@ mod account_quota_tests {
                 LlmClientError::UpstreamHttp {
                     status: StatusCode::BAD_REQUEST,
                     body: json!({"error": {"message": "bad"}}).to_string(),
+                    retry_after_secs: None,
                 },
             ),
             LibsyError::client_call(

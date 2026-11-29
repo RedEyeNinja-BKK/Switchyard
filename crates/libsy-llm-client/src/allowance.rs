@@ -96,6 +96,14 @@ const DEFAULT_PROVIDER_TOLERANCE: Duration = Duration::from_secs(600);
 /// vision outlier from locking out every later text request on the same key.
 const MAX_OBSERVED_RATIO: u32 = 3_000;
 
+/// Half-life of a learned admission ratio, in seconds.
+///
+/// A ratio learned from one outlier decays back toward 1.0 so a single vision request whose
+/// estimate skipped inline base64 payloads does not poison every later text request on the
+/// same key. Ten minutes is two collection intervals: long enough to survive a missed round,
+/// short enough that a recovered lane serves again within minutes.
+const RATIO_DECAY_HALF_LIFE_SECONDS: u64 = 600;
+
 /// How long a confirmed exhaustion keeps refusing after readings stop arriving.
 ///
 /// A reading that says the account is empty is the only thing standing between this lane
@@ -1925,6 +1933,11 @@ struct Ledger {
     /// base64 payloads (which the estimator cannot count) must not be able to poison a text
     /// lane permanently with a 30×+ ratio that outlives the minute window it was measured in.
     observed_ratio: u32,
+    /// When  was last raised, on this host's clock.
+    ///
+    /// Used to decay the ratio back toward 1.0 so one outlier does not poison the lane
+    /// until the process restarts. See [].
+    ratio_last_updated: Option<SystemTime>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2097,6 +2110,9 @@ impl QuotaGovernor {
     ///   reserved. The extra tokens are spent from this window now rather than discovered as
     ///   an overrun by the provider's meter later, which is the point: the next request on
     ///   this model must see less headroom than the estimate implied.
+    ///   When the learned ratio is already capped at [`MAX_OBSERVED_RATIO`], the estimator is
+    ///   clearly broken (it skipped inline base64 payloads), so the inflated actual is not
+    ///   charged against the window — doing so would punish the lane for an estimator artifact.
     /// - The ledger's learned ratio rises to cover this sample, so the next reservation on
     ///   this model is padded to the worst observed under-count instead of waiting for an
     ///   operator to guess a pad.
@@ -2112,23 +2128,63 @@ impl QuotaGovernor {
         let Some(ledger) = ledgers.get_mut(&ticket.key) else {
             return;
         };
+        // Decay any stale ratio before considering a new sample, so one outlier self-heals
+        // instead of poisoning the lane until the process restarts.
+        Self::decay_observed_ratio(ledger, SystemTime::now());
         let mut raised_ratio: Option<u32> = None;
         if let Some(spend) = ledger
             .spends
             .iter_mut()
             .find(|spend| spend.sequence == ticket.sequence)
         {
-            spend.tokens = spend.tokens.max(actual_tokens);
             if spend.estimated > 0 {
                 let ratio = u128::from(actual_tokens) * 1_000 / u128::from(spend.estimated);
                 let ratio = u32::try_from(ratio).unwrap_or(u32::MAX).max(1_000).min(MAX_OBSERVED_RATIO);
                 if ratio > ledger.observed_ratio {
                     raised_ratio = Some(ratio);
                 }
+                // A capped ratio means the estimator skipped inline payloads — the actual is
+                // not chargeable against the window, because the lane is being punished for an
+                // estimator artifact rather than for real traffic.
+                if ratio < MAX_OBSERVED_RATIO {
+                    spend.tokens = spend.tokens.max(actual_tokens);
+                }
+            } else {
+                spend.tokens = spend.tokens.max(actual_tokens);
             }
         }
         if let Some(ratio) = raised_ratio {
             ledger.observed_ratio = ratio;
+            ledger.ratio_last_updated = Some(SystemTime::now());
+        }
+    }
+
+    /// Decay a stale learned ratio back toward 1.0 so one outlier does not poison the lane
+    /// until the process restarts.
+    ///
+    /// Exponential decay with a [`RATIO_DECAY_HALF_LIFE_SECONDS`] half-life: after ten
+    /// minutes a 3× ratio has halved toward 1.0, after twenty minutes it is a quarter of the
+    /// way back, and so on. A ratio at the floor (1.0) is untouched.
+    fn decay_observed_ratio(ledger: &mut Ledger, now: SystemTime) {
+        let Some(last_updated) = ledger.ratio_last_updated else {
+            return;
+        };
+        let Ok(elapsed) = now.duration_since(last_updated) else {
+            return;
+        };
+        let elapsed_secs = elapsed.as_secs();
+        if elapsed_secs == 0 || ledger.observed_ratio <= 1_000 {
+            return;
+        }
+        let half_life = RATIO_DECAY_HALF_LIFE_SECONDS as f64;
+        let decay_factor = 0.5f64.powf(elapsed_secs as f64 / half_life);
+        let new_ratio = 1_000.0 + (ledger.observed_ratio as f64 - 1_000.0) * decay_factor;
+        let new_ratio = new_ratio.round() as u32;
+        if new_ratio <= 1_000 {
+            ledger.observed_ratio = 1_000;
+            ledger.ratio_last_updated = None;
+        } else if new_ratio < ledger.observed_ratio {
+            ledger.observed_ratio = new_ratio;
         }
     }
 

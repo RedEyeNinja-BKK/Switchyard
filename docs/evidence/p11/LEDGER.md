@@ -214,3 +214,22 @@ The setting stays absent; R-B2 and R-B3 follow R-B1 health and are not executed.
 
 107 → 104 through the console admin API, five nodes reloaded and read back, no SQL write. `smart-gemini-decision`
 added. Agent-level and typed-decision runtime qualification remain known limits.
+
+## P11 activation - R-B2 deployed, R-B3 blocked (2026-11-29T02:40Z)
+
+Receipt: `RECEIPT-20261129-E.md`.
+
+R-B2 is live: release `20261129T023959Z-f817a97e3516fd04-02587e3e`, binary `f817a97e…` (31,334,776 B),
+manifest unchanged `02587e3e…`, capabilities `98f14ce6…`; P9 PASS direct 55 / qualified 55 /
+failures 0; capability gate PREFLIGHT PASS (71 families preserved); PID 931384; `/proc/<pid>/exe`
+sha256 = `f817a97e…`; 74 models; quota counters untouched (0 root-owned). No promote; LKG unmoved.
+The reverse-rollback release `20261128T200050Z-0222872a…` was added to PROTECTED because it lost
+CURRENT's implicit protection.
+
+R-B1 was verified as **not applied**: payload installed and hashes verified, stage extracted, but no
+transaction pointer, no rb1 slots, no `99z-rb1-retry-scope.conf` drop-ins, units still on their base
+slots (uptimes 2.2-4.3 days). The drain gate is currently failing (:8080 busy=1, :8084 busy=2).
+
+R-B3 is therefore **not applied**: the setting `model.sdk_retry_suppressed_origins` has no key in
+either live `settings_registry.py` and no `_retry_scope.py`, so writing it would be inert. The live
+setting remains `[]`.

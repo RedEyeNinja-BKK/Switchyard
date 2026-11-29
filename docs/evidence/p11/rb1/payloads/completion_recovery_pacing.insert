@@ -1,0 +1,57 @@
+#: The longest wait a single turn may spend waiting for an upstream's own interval.
+#:
+#: One refusal whose honest wait is longer than this cannot be honoured inside a turn: the
+#: caller is told when to come back and the turn ends. It is deliberately not a promise that
+#: waiting this long is always allowed -- it caps the sleep, and a longer advertised interval
+#: stops the ladder instead of shortening it.
+RETRY_AFTER_MAX_SECONDS = 60.0
+
+
+def retry_after_delay(error: BaseException | None, *, depth: int = 4) -> float | None:
+    """The wait an upstream asked for, in seconds, or ``None`` when it named none.
+
+    Reads the standard ``Retry-After`` header from whichever exception in the cause chain
+    carries a response. Only delta-seconds are honoured: an HTTP-date would have to be
+    compared against a clock the caller does not own, and no measured lane sends one.
+
+    The value is returned unclamped and unmodified. Deciding what a given interval means is
+    the caller's job, because the two answers differ -- an interval the turn can afford is
+    slept, one it cannot ends the ladder -- and silently shortening the second is exactly the
+    retry-before-the-upstream-is-ready behaviour this exists to prevent.
+    """
+    seen: set[int] = set()
+    current = error
+    for _ in range(depth):
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        value = _retry_after_header(current)
+        if value is not None:
+            return value
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def _retry_after_header(error: BaseException) -> float | None:
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("retry-after")
+    except Exception:  # a mock or exotic header object is not a wait we can read
+        return None
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        return None
+    if seconds != seconds or seconds in (float("inf"), float("-inf")):
+        return None
+    return max(seconds, 0.0)
+
+

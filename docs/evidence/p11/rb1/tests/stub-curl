@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Stub curl: answers /health for the ports the harness knows, and can be told to
+# withhold one, so a health gate can be made to fail for exactly one unit.
+set -u
+SB=${SB:?}
+url=""
+for a in "$@"; do
+  case "$a" in
+    http*) url=$a ;;
+  esac
+done
+port=$(printf '%s' "$url" | sed -n 's|.*127\.0\.0\.1:\([0-9]\+\).*|\1|p')
+[ -n "$port" ] || exit 6
+printf 'HEALTH %s\n' "$port" >> "$SB/sysd/calls.log"
+if [ -f "$SB/sysd/fail_health" ] && [ "$(cat "$SB/sysd/fail_health")" = "$port" ]; then
+  exit 22
+fi
+printf '{"status":"ok"}'

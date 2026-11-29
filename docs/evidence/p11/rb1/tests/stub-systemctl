@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Stub systemctl for the R-B1 failure-injection harness.
+#
+# It refuses the shapes the real peer refuses and records every invocation, so a
+# test can prove ORDERING (one unit at a time) rather than infer it from a final
+# state. It also provides the two fault-injection levers the harness needs, which
+# the real systemd cannot be asked for on a live host:
+#
+#   $SB/sysd/fail_restart   a unit name: restart returns 1 for it
+#   $SB/sysd/crash_restart  a unit name: restart SIGKILLs its caller (a crash)
+#   $SB/sysd/wrong_exec     a unit name: restart leaves a base-slot ExecStart in place
+set -u
+
+SB=${SB:?the harness must export SB}
+UNIT_DIR=$SB/sysd/units
+LOG=$SB/sysd/calls.log
+mkdir -p "$UNIT_DIR"
+
+cmd=${1:-}
+shift || true
+
+record() { printf '%s\n' "$*" >> "$LOG"; }
+
+dropin_slot() { # unit -> the slot named by its rb1 drop-in, or empty
+  local conf="$RB1_DROPIN_ROOT/$1.service.d/99z-rb1-retry-scope.conf"
+  [ -f "$conf" ] || return 0
+  sed -n 's|^Environment=PYTHONPATH=.*/\(turnstone-v[^/]*\)$|\1|p' "$conf" | head -1
+}
+
+base_slot() { # unit -> the base slot recorded at sandbox creation
+  cat "$UNIT_DIR/$1.base" 2>/dev/null
+}
+
+case "$cmd" in
+  daemon-reload)
+    record "DAEMON-RELOAD"
+    ;;
+  show)
+    unit=${1:-}
+    [ -n "$unit" ] || { echo "systemctl show needs a unit" >&2; exit 1; }
+    shift
+    prop=""; value=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -p) prop=$2; shift 2 ;;
+        --value) value=1; shift ;;
+        *) shift ;;
+      esac
+    done
+    [ -f "$UNIT_DIR/$unit.execstart" ] || { echo "Unit $unit could not be found." >&2; exit 5; }
+    case "$prop" in
+      ExecStart)
+        if [ "$value" = 1 ]; then cat "$UNIT_DIR/$unit.execstart"; else
+          printf '{ path=/usr/bin/env ; argv[]=%s ; }\n' "$(cat "$UNIT_DIR/$unit.execstart")"
+        fi
+        ;;
+      MainPID)
+        if [ "$value" = 1 ]; then echo 4242; else echo "MainPID=4242"; fi
+        ;;
+      *) [ "$value" = 1 ] && echo "" || echo "$prop=" ;;
+    esac
+    ;;
+  restart)
+    # The real command both refuses zero units and accepts several. We accept
+    # several so the harness can SEE a parallel restart rather than have the stub
+    # hide it; the assertion is on the recorded line, not on the stub's strictness.
+    [ $# -gt 0 ] || { echo "systemctl restart needs at least one unit" >&2; exit 1; }
+    record "RESTART $*"
+    for unit in "$@"; do
+      if [ -f "$SB/sysd/crash_restart" ] && [ "$(cat "$SB/sysd/crash_restart")" = "$unit" ]; then
+        kill -9 "$PPID" 2>/dev/null
+        sleep 5
+        exit 1
+      fi
+      if [ -f "$SB/sysd/fail_restart" ] && [ "$(cat "$SB/sysd/fail_restart")" = "$unit" ]; then
+        echo "Job for $unit.service failed." >&2
+        exit 1
+      fi
+      slot=$(dropin_slot "$unit")
+      [ -n "$slot" ] || slot=$(base_slot "$unit")
+      if [ -f "$SB/sysd/wrong_exec" ] && [ "$(cat "$SB/sysd/wrong_exec")" = "$unit" ]; then
+        slot=$(base_slot "$unit")
+      fi
+      port=$(cat "$UNIT_DIR/$unit.port")
+      printf '/usr/bin/env PYTHONPATH=%s/%s /opt/turnstone-venv-v194/bin/turnstone-server --host 127.0.0.1 --port %s' \
+        "$RB1_OVL" "$slot" "$port" > "$UNIT_DIR/$unit.execstart"
+    done
+    ;;
+  is-active)
+    echo active
+    ;;
+  *)
+    echo "stub systemctl: unsupported verb '$cmd'" >&2
+    exit 1
+    ;;
+esac

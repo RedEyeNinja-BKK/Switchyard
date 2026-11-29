@@ -227,6 +227,45 @@ target = "tg"
 id = "rh-route"
 type = "passthrough"
 target = "th"
+
+[llm_clients.cm]
+format = "openai_chat"
+base_url = "http://127.0.0.1:%(stub)d/v1"
+max_retries = 0
+failure_cooldown_ms = 0
+
+[llm_clients.cn]
+format = "openai_chat"
+base_url = "http://127.0.0.1:%(stub)d/v1"
+max_retries = 0
+failure_cooldown_ms = 0
+
+[targets.tm]
+id = "tm"
+llm_client = "cm"
+requests_per_minute = 600
+max_input_tokens = 200000
+input_tokens_per_minute = 400000
+
+[targets.tn]
+id = "tn"
+llm_client = "cn"
+requests_per_minute = 600
+max_input_tokens = 200000
+input_tokens_per_minute = 400000
+
+# One owning target, one healthy sibling behind it, so a refused first leg can be
+# outrun instead of slept on.
+[routes.rm-route]
+id = "rm-route"
+type = "passthrough"
+target = "tm"
+
+[routes.rn-route]
+id = "rn-route"
+type = "passthrough"
+target = "tm"
+candidates = ["tn"]
 """
 
 
@@ -348,9 +387,18 @@ def scenario_c_minute_window():
 
 
 def turnstone_client():
-    sys.path.insert(0, TURNSTONE_TREE)
-    from turnstone.core.providers import create_client
+    """A real Turnstone client for the staged server, with the router declared.
 
+    The staged server *is* the router in this harness, so the deployment's declaration is
+    reproduced here: its origin is what Turnstone re-issues onto, which is the one place
+    the SDK's own retry is suppressed. Without the declaration the SDK keeps its vendor
+    default and re-issues beneath the ladder (D4/F would see extra outbound attempts) -
+    which is the behaviour this scenario set is meant to catch, not to rely on.
+    """
+    sys.path.insert(0, TURNSTONE_TREE)
+    from turnstone.core.providers import _retry_scope, create_client
+
+    _retry_scope.configure("http://127.0.0.1:%d" % SRV_PORT)
     return create_client("openai-compatible",
                          base_url="http://127.0.0.1:%d/v1" % SRV_PORT,
                          api_key="staging-not-a-secret")
@@ -531,6 +579,170 @@ def scenario_i_tool_replay():
               "gap=%.2fs" % round(second["t"] - first["t"], 2))
 
 
+
+def scenario_k_sdk_streaming():
+    """The real SDK streams through Switchyard, and reads the wait off a refused stream."""
+    import openai
+
+    client = turnstone_client()
+    stub_reset([{"status": 200, "sse": True}])
+    stream = client.chat.completions.create(
+        model="rd-route", messages=[{"role": "user", "content": "hi"}],
+        stream=True, max_tokens=32)
+    text = "".join(
+        (chunk.choices[0].delta.content or "") for chunk in stream if chunk.choices)
+    grade("K1 SDK streams the answer through Switchyard", text == "stub ok", "text=%r" % text)
+    calls = stub_log()
+    grade("K2 one outbound for the stream", len(calls) == 1, "stub hits=%d" % len(calls))
+
+    stub_reset([{"status": 429, "retry_after": "6", "code": "rate_limit_exceeded",
+                 "message": "stream throttled"}])
+    header = None
+    try:
+        client.chat.completions.create(
+            model="rd-route", messages=[{"role": "user", "content": "hi"}],
+            stream=True, max_tokens=32)
+    except openai.RateLimitError as exc:
+        header = exc.response.headers.get("retry-after")
+    grade("K3 a refused stream still carries the interval", header == "6",
+          "retry-after=%r" % header)
+    grade("K4 no SDK retry on the refused stream", len(stub_log()) == 1,
+          "stub hits=%d" % len(stub_log()))
+
+
+def scenario_l_sdk_tool_replay():
+    """The SDK's tool turn is replayed byte for byte through Switchyard's retry."""
+    client = turnstone_client()
+    stub_reset([{"status": 429, "retry_after": "2", "code": "rate_limit_exceeded",
+                 "message": "retry after a tool turn"},
+                {"status": 200}])
+    response = client.chat.completions.create(
+        model="re-route",
+        messages=[
+            {"role": "user", "content": "what is the weather in Bangkok?"},
+            {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "call_sdk1", "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\":\"Bangkok\"}"}}]},
+            {"role": "tool", "tool_call_id": "call_sdk1", "content": "31 C, humid"},
+        ],
+        tools=[{"type": "function", "function": {
+            "name": "get_weather", "parameters": {"type": "object", "properties": {}}}}],
+        max_tokens=32,
+    )
+    calls = [c for c in stub_log() if c["path"].startswith("/v1/chat")]
+    grade("L1 SDK tool turn served after the retry",
+          response.choices[0].message.content == "stub ok", "reply=%r" % response.choices[0].message.content)
+    grade("L2 two attempts", len(calls) == 2, "stub hits=%d" % len(calls))
+    if len(calls) == 2:
+        grade("L3 SDK replay is byte-identical", calls[0]["sha256"] == calls[1]["sha256"],
+              "digests %s vs %s" % (calls[0]["sha256"][:12], calls[1]["sha256"][:12]))
+        grade("L4 SDK tool call not duplicated",
+              calls[0]["shape"]["tool_ids"] == calls[1]["shape"]["tool_ids"] ==
+              ["call_sdk1", "tool:call_sdk1"],
+              "tool_ids=%r" % (calls[1]["shape"]["tool_ids"],))
+
+
+def scenario_m_autonomous_recovery():
+    """Turnstone's own ladder waits the advertised interval and re-issues by itself.
+
+    Scenario F paces with a harness ``sleep``. This one does not sleep at all: the session
+    is handed a real SDK client pointed at the staged server and calls ``send()`` once, so
+    the only code that can wait between attempts is Turnstone's creation ladder reading
+    ``Retry-After`` off the refusal. Every recorded gap therefore belongs to the ladder.
+    """
+    from tests._session_helpers import RecordingUI, make_session
+
+    from turnstone.core.storage import get_storage
+
+    stub_reset([{"status": 429, "retry_after": "2", "code": "rate_limit_exceeded",
+                 "message": "wait two"},
+                {"status": 429, "retry_after": "2", "code": "rate_limit_exceeded",
+                 "message": "wait two again"},
+                {"status": 200, "sse": True}])
+    client = turnstone_client()
+    ui = RecordingUI()
+    session = make_session(client=client, model="rm-route", ui=ui)
+    get_storage().register_workstream(session.ws_id, user_id=session._user_id,
+                                     kind=session._kind)
+    session._title_generated = True
+    cwd = os.getcwd()
+    os.chdir(ROOT)  # ChatSession's storage fallback writes beside the cwd
+
+    # Attribute every wait: ``time.sleep`` calls made by this file (the harness) and the
+    # delay the session's own ladder asked its cancel-aware wait to serve. The ladder does
+    # not use ``time.sleep`` (it waits on the run's cancel event), so it is instrumented at
+    # the method that owns the wait rather than guessed at from wall time.
+    from turnstone.core.session import ChatSession
+
+    real_sleep = time.sleep
+    harness_sleeps = []
+    ladder_waits = []
+    real_backoff = ChatSession._backoff_or_cancelled
+
+    def counting_sleep(seconds):
+        if sys._getframe(1).f_code.co_filename.endswith("harness.py"):
+            harness_sleeps.append(float(seconds))
+        real_sleep(seconds)
+
+    def recording_backoff(self, delay, my_generation=0):
+        ladder_waits.append(float(delay))
+        return real_backoff(self, delay, my_generation)
+
+    time.sleep = counting_sleep
+    ChatSession._backoff_or_cancelled = recording_backoff
+    try:
+        t0 = time.time()
+        try:
+            session.send("hello there")
+            outcome = "completed"
+        except BaseException as exc:  # noqa: BLE001
+            outcome = type(exc).__name__
+        wall = time.time() - t0
+    finally:
+        time.sleep = real_sleep
+        ChatSession._backoff_or_cancelled = real_backoff
+        os.chdir(cwd)
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    calls = [c for c in stub_log() if c["path"].startswith("/v1/chat")]
+    gaps = [round(calls[i + 1]["t"] - calls[i]["t"], 2) for i in range(len(calls) - 1)]
+    text = " ".join(str(getattr(m, "content", m)) for m in session.messages)
+    grade("M1 the turn completed", outcome == "completed", "outcome=%s" % outcome)
+    grade("M2 the ladder re-issued twice on its own", len(calls) == 3, "stub hits=%d" % len(calls))
+    grade("M3 every gap is the advertised 2 s +-0.8",
+          len(gaps) == 2 and all(abs(g - 2.0) <= 0.8 for g in gaps), "gaps=%r" % gaps)
+    grade("M4 the answer was served after the waits", "stub ok" in text, "text=%r" % text[:80])
+    grade("M5 the harness itself never slept", not harness_sleeps, "harness sleeps=%r" % harness_sleeps)
+    grade("M6 the ladder asked for exactly the advertised waits",
+          len(ladder_waits) == 2 and all(abs(d - 2.0) <= 0.05 for d in ladder_waits),
+          "ladder waits=%r wall=%.2fs" % (ladder_waits, wall))
+
+
+def scenario_n_healthy_sibling():
+    """A refused leg's interval does not park the route: a healthy sibling still serves.
+
+    The caller must be answered promptly. If the refusal's ``Retry-After`` (30 s here) were
+    honoured on the request path instead of paced by the client, this call would either
+    block for 30 s or fail; a sibling in the same route must be reachable immediately.
+    """
+    stub_reset([{"status": 429, "retry_after": "30", "code": "rate_limit_exceeded",
+                 "message": "first leg is resting"}])
+    t0 = time.time()
+    status, headers, doc = chat("rn-route", timeout=25)
+    elapsed = time.time() - t0
+    calls = [c for c in stub_log() if c["path"].startswith("/v1/chat")]
+    body = str(doc)[:160]
+    grade("N1 the sibling served the request", status == 200, "status=%s body=%s" % (status, body))
+    grade("N2 two attempts: the refused leg then the sibling", len(calls) == 2,
+          "stub hits=%d" % len(calls))
+    grade("N3 nothing slept the refused leg's 30 s", elapsed < 10.0, "elapsed=%.2fs" % elapsed)
+    grade("N4 the served answer carries no interval", headers.get("retry-after") is None,
+          "retry-after=%r" % headers.get("retry-after"))
+
+
 def main():
     ok, body = start()
     if not ok:
@@ -548,6 +760,10 @@ def main():
         scenario_g_streaming()
         scenario_h_cancellation()
         scenario_i_tool_replay()
+        scenario_k_sdk_streaming()
+        scenario_l_sdk_tool_replay()
+        scenario_m_autonomous_recovery()
+        scenario_n_healthy_sibling()
     finally:
         stop()
     passed = sum(1 for _, ok, _ in RESULTS if ok)

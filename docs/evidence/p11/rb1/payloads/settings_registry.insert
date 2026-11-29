@@ -1,0 +1,16 @@
+        SettingDef(
+            "model.sdk_retry_suppressed_origins",
+            "str",
+            "",
+            "Router endpoints whose SDK clients must not retry on their own",
+            "model",
+            help="Comma- or newline-separated origins (for example "
+            "https://switchyard.example.net:4000) that Turnstone itself re-issues "
+            "onto. Their SDK client is built with retries disabled so one planned "
+            "attempt cannot become several unplanned outbound requests, and so the "
+            "wait an upstream advertises is spent once, read. Every other endpoint "
+            "keeps its SDK's own retry default. An entry may be a bare host, which "
+            "matches http and https on the default ports; leave the value empty to "
+            "keep every lane on the SDK default. Takes effect on the next model "
+            "reload.",
+        ),

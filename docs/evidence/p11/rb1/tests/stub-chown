@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Stub chown: records the call so the harness can assert the installer asks for the
+# right owner on the right paths, without needing a second uid in the namespace.
+set -u
+printf 'CHOWN %s\n' "$*" >> "${SB:?}/sysd/calls.log"
+exit 0

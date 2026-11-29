@@ -94,6 +94,20 @@ git diff <deployed> HEAD -- '*.rs'  →  0 bytes
 divergence is Python tooling, evidence and manifest material; its Rust view of the retry
 work was the pre-`retry_after_secs` shape, which the merge correctly discarded.
 
+The specific properties the reconciliation was required to preserve, each with the artefact
+that shows it rather than an assurance:
+
+| Property | Carried by | Evidence in this tree |
+| --- | --- | --- |
+| Routing behaviour | `routes.toml` + Rust | manifest byte-identical to production (`02587e3e…`, 145,413 B); Rust diff 0 bytes |
+| Quota isolation | `[quota]` in the manifest + `release_validate.py` | section 6a: isolate-before-validate executed against production state, state unchanged |
+| Image-token accounting | estimator in `libsy-llm-client` (Rust) | unchanged from the deployed binary. Note precisely: the undeployed estimator fix `4afc439e` is **not** an ancestor of this tree either, so this branch neither carries it nor regresses the deployed behaviour |
+| P11 retry staging | `docs/evidence/p11/` + `retry_after_secs` in Rust | evidence documents retained through the add/add resolutions; 117 `retry_after_secs` occurrences in the crates |
+| `Retry-After` | `libsy-llm-client/src/{client,run}.rs` | the 4 + 10 conflict hunks were all the pre-`retry_after_secs` shape and were resolved to the deployed side, so the field is intact |
+| Pacing | `f1550470` | the merge base of this branch is the pacing commit itself: *fix(pacing): position-aware estimate and frequency-independent decay* |
+| Redacted projection | `scripts/deploy/production/` | `main`'s tooling merged; round trip of the live manifest measured at `02587e3e…` → `7669ac0e…` (section 5) |
+
+
 ## 4. Provenance: declared attestation vs reproduced build
 
 Rebuilding the deployed source on the build host:

@@ -87,6 +87,15 @@ const DAY_SECONDS: i64 = 86_400;
 /// it is always reported rather than assumed.
 const DEFAULT_PROVIDER_TOLERANCE: Duration = Duration::from_secs(600);
 
+/// The maximum learned admission ratio, in permille.
+///
+/// A single vision request whose estimate skips inline base64 payloads (which the estimator
+/// cannot count) can report an actual count tens of times the estimate. Without a cap, that
+/// single sample poisons the lane permanently because `observed_ratio` never decays. Three
+/// times covers the measured estimator error (+24 %) with headroom, while blocking a 30×+
+/// vision outlier from locking out every later text request on the same key.
+const MAX_OBSERVED_RATIO: u32 = 3_000;
+
 /// How long a confirmed exhaustion keeps refusing after readings stop arriving.
 ///
 /// A reading that says the account is empty is the only thing standing between this lane
@@ -1911,6 +1920,10 @@ struct Ledger {
     /// the operator guessed before any traffic existed. A ratio below 1.0 is discarded
     /// because it only appears when the estimate over-counted, and an over-count needs no
     /// protection.
+    ///
+    /// Capped at [`MAX_OBSERVED_RATIO`]: a single vision request whose estimate skips inline
+    /// base64 payloads (which the estimator cannot count) must not be able to poison a text
+    /// lane permanently with a 30×+ ratio that outlives the minute window it was measured in.
     observed_ratio: u32,
 }
 
@@ -2108,7 +2121,7 @@ impl QuotaGovernor {
             spend.tokens = spend.tokens.max(actual_tokens);
             if spend.estimated > 0 {
                 let ratio = u128::from(actual_tokens) * 1_000 / u128::from(spend.estimated);
-                let ratio = u32::try_from(ratio).unwrap_or(u32::MAX).max(1_000);
+                let ratio = u32::try_from(ratio).unwrap_or(u32::MAX).max(1_000).min(MAX_OBSERVED_RATIO);
                 if ratio > ledger.observed_ratio {
                     raised_ratio = Some(ratio);
                 }
@@ -3036,6 +3049,40 @@ mod tests {
         governor.release(&ticket);
         governor.reconcile(&ticket, 9_000);
         assert_eq!(governor.used(&key, instant(0)), (0, 0));
+    }
+
+    /// A single vision-style outlier cannot poison a text lane forever: the learned ratio is
+    /// capped at MAX_OBSERVED_RATIO, and once a window ages out the lane is usable again.
+    #[test]
+    fn an_observed_ratio_outlier_is_capped_and_does_not_lock_out_the_lane() {
+        let governor = QuotaGovernor::new();
+        let key = governor_key("google/gemini-3.5-flash-lite");
+        // 250K input tokens per minute, no request axis.
+        let limits = minute_limits(None, Some(250_000));
+
+        // A vision request: the estimator counts only text (~23K), but Google reports
+        // ~812K prompt tokens because the base64 image payload is skipped by the estimator.
+        let ticket = governor
+            .reserve_with_margin_at(&key, limits, AdmissionMargin::NONE, 23_473, instant(0))
+            .expect("the vision request fits")
+            .expect("paced");
+        governor.reconcile(&ticket, 812_000);
+        assert_eq!(governor.observed_ratio(&key), MAX_OBSERVED_RATIO);
+
+        // At the capped ratio, a 24K text estimate reserves 24_000 * 3 = 72K, which fits
+        // inside 250K — the lane is still usable for text.
+        let text_ticket = governor
+            .reserve_with_margin_at(&key, limits, AdmissionMargin::NONE, 24_000, instant(1))
+            .expect("a text request still fits after the vision outlier")
+            .expect("paced");
+        governor.release(&text_ticket);
+
+        // After the window expires, the lane is usable again for a moderate request.
+        let fresh_ticket = governor
+            .reserve_with_margin_at(&key, limits, AdmissionMargin::NONE, 80_000, instant(120))
+            .expect("the lane is usable again after the window ages out")
+            .expect("paced");
+        governor.release(&fresh_ticket);
     }
 
     /// The static ceiling used by the pre-dispatch filter is the exact inverse of `apply`.

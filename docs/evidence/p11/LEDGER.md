@@ -328,3 +328,24 @@ transcription round trip exact twice (router and `infer audio transcribe`); spat
 undeclared); three containment refusals including a symlink escape; Lyria 30 s delivered
 (5,760,044 B = 30.000 s) and 300 s refused rather than shortened; `ST_Route`, TTS (`openai`),
 `ST_Embed` and the allowlist unchanged; Live still not registered.
+
+## 2026-11-29 (later) - allowance spend fix published; registry reconciled; R-B1 re-verified
+
+Full detail in `RECEIPT-20261129-C.md`. Headlines:
+
+- **Allowance**: `MAX_OBSERVED_RATIO` had been suppressing real provider spend. Corrected so the
+  request's slot always rises to the reported count and only the *learned margin* is capped (and
+  decays, at admission as well as at completion). The 812K-vision / 23K-estimate case is now charged
+  in full and pinned by a test. Branch `fix/p11-allowance-cap-and-box2d`, remote tip `699febc`,
+  remote-verified via `git ls-remote`. `cargo test --workspace`: 70 suites, 2089 tests, 0 failed.
+- **Build repair**: the workspace had not compiled since `a2625a3` added `retry_after_secs` to
+  `LlmClientError::UpstreamHttp`; seven construction sites were updated (`None` in every case).
+  Two of those commits are build-fix only and change no expectation.
+- **Registry reconciliation executed** through the restored console admin: 107 → 104 rows.
+  Removed `google-decision`, `tier1-decision`, `VC_Paid`, `vc-paid-core` (all absent from the
+  deployed manifest, zero usage, no credential, no setting referencing them); added
+  `smart-gemini-decision` mirroring the live lane's `noul/choice/score` target declaration.
+  All five servers reload `ok` with 104 aliases. Pre-state at `/var/tmp/p11/p11-registry-prestate.jsonl`.
+- **R-B1 re-verified, not applied**: staged slots and installer digests re-hashed on the host, both
+  `MANIFEST.sha256` verified, `--check` exit 0 under the unprivileged account. `--apply` remains
+  owner-rooted.

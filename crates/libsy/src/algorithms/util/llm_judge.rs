@@ -688,6 +688,7 @@ mod tests {
                 LlmClientError::UpstreamHttp {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
                     body: "server error".to_string(),
+                    retry_after_secs: None,
                 },
                 "upstream_5xx",
             ),
@@ -695,6 +696,7 @@ mod tests {
                 LlmClientError::UpstreamHttp {
                     status: StatusCode::FOUND,
                     body: "redirect".to_string(),
+                    retry_after_secs: None,
                 },
                 "upstream_non_5xx",
             ),

@@ -721,6 +721,7 @@ async fn fail_open_logs_redact_the_upstream_error_body() {
                 Err(LlmClientError::UpstreamHttp {
                     status: http::StatusCode::INTERNAL_SERVER_ERROR,
                     body: format!("{MARKER}: validation failed"),
+                    retry_after_secs: None,
                 })
             } else {
                 Ok(reply("done"))

@@ -1,0 +1,11 @@
+t_check_is_inert                               PASS current: on the original slots (expected before --apply)
+t_tamper_refused                               PASS REFUSED: turnstone-v1.9.4-rb1-5776e0453a8cab67/turnstone/server.py is 170cb41e3ec76c3a6a86b90f693709270bd8ba10b82fb0fbfb03228d151c47a9, pinned 00e7f1cf028a264f1f1f1aead9401edd4c9c05e73c23554a5d523bbea9229f88
+t_writable_stage_refused                       PASS REFUSED: stage contains a group/other-writable entry: /tmp/rb1t.yfcwyibr/stage/turnstone-v1.9.4-rb1-5776e0453a8cab67/turnstone/server.py
+t_stale_base_refused                           PASS REFUSED: turnstone-server's current slot turnstone-v1.9.4-doesnotexist does not exist under /tmp/rb1t.br13kdr0/ovl
+t_nonempty_setting_refused                     PASS REFUSED: model.sdk_retry_suppressed_origins is already set: [{"node_id": "", "value": "https://x"}]
+t_active_work_refused                          PASS REFUSED: turnstone-server :8080 has 1 active workstream(s); drain before R-B1
+t_rollback_uses_recorded_base                  PASS ['turnstone-v1.9.4-custombase']
+t_restore_failure_is_counted                   PASS ROLLBACK INCOMPLETE: state preserved at /tmp/rb1t._zlpso8q/state/rb1-20261129T022653Z
+t_inuse_slot_kept                              PASS ROLLBACK INCOMPLETE: state preserved at /tmp/rb1t.l22r28bp/state/rb1-20261129T022653Z
+
+9/9 refusal tests passed

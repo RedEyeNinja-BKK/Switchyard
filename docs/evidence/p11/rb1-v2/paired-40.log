@@ -1,0 +1,45 @@
+staged server healthy; config /var/tmp/retry-stage-20261129/run/stage.toml
+A1 upstream 429 status preserved                     PASS status=429
+A2 provider message and code preserved               PASS code='rate_limit_exceeded'
+A3 one outbound attempt, no hidden retry             PASS stub hits=1
+A4 upstream interval forwarded verbatim              PASS retry-after='7'
+A5 internal parse: retry gap equals 3 s +-0.6        PASS gap=3.0
+A6 max_retries=1 spends exactly two attempts         PASS stub hits=2
+B1 first 503 reaches the caller                      PASS status=503
+B2 cooldown refuses locally with 503                 PASS status=503
+B3 retry-after within 1..=6                          PASS retry-after='5'
+B4 no second outbound while cooling                  PASS stub hits=1
+B5 refusal is immediate                              PASS elapsed=0.00s
+B6 refusal keeps the established code                PASS code='temporarily_unavailable'
+C1 first call served                                 PASS status=200
+C2 second call refused 429                           PASS status=429
+C3 minute-window code                                PASS code='minute_allowance_throttled'
+C4 retry-after within 1..=60                         PASS retry-after='59'
+C5 only one outbound issued                          PASS stub hits=1
+D1 SDK serves the first call                         PASS content='stub ok'
+D2 SDK raises RateLimitError                         PASS exc=RateLimitError
+D3 Turnstone reads the advertised interval           PASS delay=59.0
+D4 no hidden SDK retry                               PASS stub hits=1
+D5 the SDK itself does not sleep                     PASS elapsed=0.00s
+F1 three advertised waits, each 2 s                  PASS waits=[2.0, 2.0, 2.0]
+F2 closing answer served                             PASS answer='stub ok'
+F3 four attempts, one per window                     PASS stub hits=4
+F4 observed gaps are 2 s +-0.8                       PASS gaps=[2.05, 2.05, 2.05]
+    (total wall 6.17s)
+G1 streaming request refused with upstream status    PASS status=429
+G2 streaming caller gets retry-after                 PASS retry-after='9'
+G3 refusal body still carries the provider code      PASS bytes=100
+G4 streamed answer is served                         PASS status=200 assembled='stub ok'
+G5 stream stays a stream (text/event-stream)         PASS content-type='text/event-stream'
+G6 stream terminates with [DONE]                     PASS events=4
+H1 cancelled caller spends one outbound attempt      PASS stub hits=1 (a second hit means the wait ignored the disconnect)
+I1 tool turn served after the retry                  PASS status=200
+I2 exactly two attempts                              PASS stub hits=2
+I3 replay is byte-identical                          PASS digests ab9fe15e7a0f vs ab9fe15e7a0f
+I4 tool call is not duplicated                       PASS tool_ids=['call_abc123', 'tool:call_abc123']
+I5 message roles unchanged across the retry          PASS roles=['user', 'assistant', 'tool']
+I6 the tool definition still accompanies the replay  PASS n_tools=1
+I7 the retry waited the advertised 2 s               PASS gap=2.00s
+
+40/40 checks passed
+rc40=0

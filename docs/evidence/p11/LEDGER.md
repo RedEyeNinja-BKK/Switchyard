@@ -68,3 +68,149 @@ The defect was corrected before deployment: the shipped candidate keeps `groups 
 Reproduction check: 64 of 65 panels are byte-identical to `v7-rev105-server-export.json`. The one intentional divergence is panel 12001's Ultra paragraph, which still reads `11 = 5/3/1/2` and `11-candidate` in the published document; the generator renders `9 = 3/3/1/2` and `9-candidate`. The live panel was not corrected because no live dashboard change was authorised in this pass.
 
 The export file is named for the server revision (`v7-rev105-server-export.json`), not for a generation counter, because the revision is the number Grafana assigns and the number the write path checks.
+## Ling retirement (2026-11-28, release `ling-out`)
+
+Owner directive: remove `inclusionai/ling-3.2-flash:free` from active Switchyard configuration and dashboards after the live catalogue stopped listing the `:free` slug.
+
+| Release | Manifest | Note |
+|---|---|---|
+| `20261128T040916Z-6a8209f97101563b-fc05b640` | `fc05b640…` (131,100 B) | **CURRENT — ling-out**: two targets, two direct aliases and memberships in `smart-route`, `smart-openrouter-free`, `smartfree`, `ST_Free` removed; `smart-route` now 8 = 3/2/1/2 |
+
+Dated evidence: OpenRouter `/api/v1/models` fetched 2026-11-28 lists `inclusionai/ling-3.2-flash` (paid) and no `:free` slug — retirement, not allowance exhaustion. The candidate was produced by a line-aware mutator that asserts the parsed-document diff equals exactly the removal set; snapshot committed as `docs/evidence/p11/routes-ling-out.toml`.
+
+Deployment: binary `6a8209f9…` unchanged (no rebuild), capabilities `987dd039…` reused, predecessor `a7ef9174` protected, `LAST-KNOWN-GOOD` `20261126T061331Z-…-737a6887` untouched, P9 `direct=53 qualified=53 failures=0`, `/v1/models` 72 with no `ling`, PID 880721, NRestarts=0.
+
+Dashboards: V7 published as **V7.101** revision **106** (export `v7-rev106-server-export.json`); V9 published as **V9.19** version **26**. Generator `scripts/economics/v7/correct_dashboard.py` reproduces the published V7.101 document (12001 carries no Ling rows and reads "53 of 53"; 12002 reads 8 = 3/2/1/2).
+
+Registry: three retired Ling definitions deleted via the documented admin API — `direct-openrouter-ling-3_2-flash-free` (`e1998a35…`), `direct-openrouter-stephen-ling-3_2-flash-free` (`3abd88dc…`) and the external `openrouter-ling-3.2-flash-free` (`09fb1ef2…`, upstream slug delisted). `POST /v1/api/admin/model-definitions/reload` returned `status: ok` for all five nodes with zero `ling` aliases; 92 → 89 definitions, all unrelated rows preserved. Pre-state (non-secret fields) captured at `/var/tmp/ling-registry-prestate.json`.
+
+## Qualification attempt (2026-11-28) — INCONCLUSIVE
+
+Six deterministic fixtures plus an independent on-disk verifier live in `/var/tmp/qual-ling-out` (t1 repair-and-retest, t2 boundary patch, t3 manifest reconciliation, t4 staged-release refusals, t5 long-context needle, t6 multi-step continuation).
+
+- Control `direct-google-gemini-3.8-flash` / `3.6-flash`: HTTP 429, daily allowance spent (20 per provider day).
+- `direct-google-gemini-3.1-flash-lite`: direct calls succeed at 4.4k and 13.3k input tokens, 429 at ~26k; `task_agent` first turn recorded at 69.4k–69.9k prompt tokens, then `503 backend temporarily unavailable` on every tool-using task (5/5 attempts, both Lite models).
+- `particle-ai/particle-1:free`: HTTP 429 rate-limited upstream; no binding created, no agentic run.
+
+Attribution: provider throughput (harness turn context vs per-minute input budget), not model quality; control failure prevents matched comparison. No admission change made; re-run when a pinnable per-candidate harness or quota headroom exists.
+
+**Correction, 2026-11-28 (supersedes the attribution above).** The throughput attribution was withdrawn. Tracing the pinned workstream's own request through Switchyard shows the first attempt did reach the provider and returned HTTP 503 after 1.63 s (`provider_unavailable`, `upstream_error (HTTP 503)`); the two retries 0.4 s and 1.4 s later never left the host — they were refused by the lane's 5 s failure cooldown (`local_unavailable`, "backend temporarily unavailable", 4.6 ms and 2.6 ms, `selected_model=""`). Turnstone surfaced only the last of those, which is why the message looked local. The 69–70k-token rows cited above belong to the parent workstream, not to a pinned candidate. Full trace, run record and both Lite T1 results: `docs/evidence/p11/qualification/EVIDENCE-20261128.md`. Fixtures and the independent verifier are now versioned in `docs/evidence/p11/qualification/`.
+
+Both Lite candidates subsequently completed fixture t1 in a pinned workstream under the same harness; each needed one resume after Switchyard's per-minute input-token budget refused further calls, and both artifacts were verified independently on disk.
+
+V9 export committed alongside: `docs/evidence/p11/v9-gen26-server-export.json` (raw server read, revision 26, title V9.19, sha256 `b6226ade…`).
+## Release lineage additions — 2026-11-28 (recorded later the same day)
+
+Two releases occurred after the `ling-out` record above and were not in this ledger:
+
+| Release | Manifest | Change | Note |
+|---|---|---|---|
+| `20261128T070126Z-6a8209f97101563b-8325fdca` | `8325fdca…` | not described in the resume file | protected; binary unchanged |
+| `20261128T080005Z-6a8209f97101563b-f3b743f5` | `f3b743f5…` (137,957 B) | label `stephen-google-tts-lanes-recovered-20261128`: adds four authorized Stephen-keyed Google TTS lanes | **CURRENT**. Config-only; binary `6a8209f9…` (31,281,480 B) not rebuilt. Capabilities `987dd039…` reused |
+
+The Stephen TTS lanes added by `f3b743f5` are `speech-stephen-2-5-flash`, `speech-stephen-3-1-flash`,
+`speech-stephen-3-8-flash-lite` and `speech-stephen-3-8-flash`, all on
+`SWITCHYARD_GEMINI_STEPHEN_API_KEY` with quota group `google-ai-studio-free-stephen`. They are working
+and must be preserved by any later candidate — the vision candidate reuses `f3b743f5` byte-for-byte, so
+it preserves them by construction.
+
+LAST-KNOWN-GOOD remains `20261126T061331Z-65757ec7aaa51166-737a6887`, not promoted. 18 releases are
+protected. Dashboard state at the time of this record: V7 title **V7.101** revision **106**; V9 title
+**V9.19** version **29**.
+
+Vision estimator correction (`ab101c0a`, binary `60c3556f…`) was built, gated and staged but **not
+activated** — it awaits an owner GO naming that hash. Measurement and localisation work for Gemini 3.8
+and Particle are in `qualification/FINDINGS-20261128-vision-gemini-particle.md`.
+
+## Correction release and dashboard republication - 2026-11-28 evening
+
+Release `20261128T182648Z-6a8209f97101563b-02587e3e` is **CURRENT**. It is a config-only correction
+release: binary `6a8209f9…` was not rebuilt, capabilities `987dd039…` reused, LAST-KNOWN-GOOD unmoved at
+`20261126T061331Z-65757ec7aaa51166-737a6887`. The manifest at `02587e3e…` is 145,413 B with 74 routes /
+60 targets, and it carries the 15 `stephen-*` capability twins plus the four recovered Stephen TTS lanes.
+
+| Item | Value |
+|---|---|
+| CURRENT | `20261128T182648Z-6a8209f97101563b-02587e3e` |
+| Manifest | `02587e3ef974b2c1a62593b5256039eb62b9cdcfc26b7fbfba314a6cba485145` (145,413 B) |
+| Rollback / predecessor | `20261128T080005Z-…-f3b743f5` (protected); LKG unchanged |
+| Service | MainPID 912928, NRestarts 0, `/v1/models` 74 |
+| Direct routes | **55** (was 53 when V7.101 was published) |
+
+### Dashboards (revision-controlled publication)
+
+Both were produced from the **byte-exact server read** of the published document, not from the repo
+builders - `build_v9_dashboard.py` emits 86 top-level panels where the live document has 77, and the V7
+builder still self-describes as V7.98. The correctors apply only the release delta and refuse the build if
+any anchor does not match exactly once.
+
+| Dashboard | Title | Grafana `version` | Corrected by | Server read |
+|---|---|---|---|---|
+| `turnstone-switchyard-v7` | **V7.102** | **107** | `scripts/economics/v7/reconcile_v102.py` | `v7-rev107-server-export.json` |
+| `turnstone-switchyard-economics-v9` | **V9.20** | **30** | `scripts/economics/v9/reconcile_v920.py` | `v9-rev30-server-export.json` |
+
+V7.102 replaces the stale "53 of 53" master-route header with "55 of 55" and adds the two rows that were
+missing (`direct-openrouter-particle-1-free`, `direct-openrouter-stephen-tencent-hy4-flash`), and drops the
+retired `fc05b640`/`a7ef9174` references. V9.20 is metadata plus one dated anchor on panel 1047; the release
+in question changed no expression, because free-tier capability lanes carry no provider spend.
+
+The title suffix is a **content** version and the Grafana `version` is the CAS revision; they advance
+together but are not the same number. Rollback backups are
+`turnstone-switchyard-v7-v106-20261128T194108Z.json` and
+`turnstone-switchyard-economics-v9-v29-20261128T194210Z.json` under
+`/var/log/turnstone-grafana/backups/`. The previous revisions (V7.101/r106, V9.19/r29) are preserved
+byte-exactly in this directory and were not edited.
+
+### Vision packet (rebuilt, not activated)
+
+`/var/tmp/vision-release-0222872a/` was reconstructed from the `cand/` inputs so that it pins the
+**deployed** manifest rather than a candidate one:
+
+| File | sha256 | Bytes |
+|---|---|---|
+| `switchyard-server` | `0222872abcaecff13c50ad3cc5346ea4896269d559cb1cea88f32f6b44013bf0` | 31,276,304 |
+| `routes.toml` | `02587e3ef974b2c1a62593b5256039eb62b9cdcfc26b7fbfba314a6cba485145` | 145,413 |
+| `capabilities.json` | `5c86a61cf94ac5b42c36ef2b2f6a88a6b47383d58fca7bec7d2f90f9d9b97317` | - |
+
+Nothing was promoted and nothing was activated; binary activation still requires an owner GO naming the
+hash. The earlier packet over `f3b743f5` (binary `3f72ab74…`, manifest `f3b743f5…`, 137,957 B) is obsolete
+and must not be deployed.
+
+## P11 round D - retry recovery handoff and allowance/spatial candidate (2026-11-29)
+
+Terminal record: `RECEIPT-20261129-D.md`. R-B1 evidence: `rb1-v2/`. Production unchanged.
+
+### Switchyard source
+
+| Candidate | Source | Binary | Bytes | State |
+|---|---|---|---|---|
+| Protected vision (deployed) | `3f72ab74` | `0222872a…` | 31,276,304 | deployed, release `20261128T200050Z-0222872abcaecff1-02587e3e` |
+| Authorised retry (R-B2) | `3e97812` | `f817a97e…` | 31,334,776 | staged, validated earlier (P9 55/55) |
+| Allowance + box_2d | `f155047` on `fix/p11-allowance-cap-and-box2d` | `57d8c8fa…` | 31,330,328 | staged only; separate candidate |
+
+`f155047` fixes two live allowance defects (position-aware media estimate; immutable decay anchor),
+replaces the fixture that asserted the old skip, and adds box_2d boundary fixtures without a contract
+change. Workspace 70 suites / 2,102 passed / 0 failed / 1 ignored; allowance 56/56; robotics 23/23;
+mutation controls kill both reintroduced defects. `request_fit.rs` also gains the bare-string payload
+correction from `b48dd32`, so it differs from the deployed vision binary (+7/−1) and travels only with
+this candidate.
+
+Historical 812K attribution: **UNKNOWN**. Neither live decision log contains 812,000/817,087; the
+nearest logged rows are ~3.67M estimates on `smart` at 2026-11-25T21:35Z and one 724,101-token row at
+2026-11-25T21:31:54.739Z. The 1,107-token A/B establishes only that request. No reconstruction.
+
+### Turnstone retry runtime (R-B1) - staged, not applied
+
+Installer `f5501cdd…`, probes `7693565b…`/`d131c28f…`, payload `0ed8eb64…`, tarball `b026da53…`
+(13,529,865 B). Implements the §D gates: root-owned install path, payload/stage trust, complete
+manifest and inventory pins (`ed4ca744…`/`12a7afee…`, 516 entries), recorded actual bases, empty-setting
+probe as the service account, drain gate, error-counting rollback, in-use slot protection, 90 s/unit.
+Tests: refusal suite 9/9; 119 passed in each slot from the extracted tarball with import origin
+asserted; paired regression 40/40 and 58/58 against `f817a97e`.
+
+The setting stays absent; R-B2 and R-B3 follow R-B1 health and are not executed.
+
+### Registry
+
+107 → 104 through the console admin API, five nodes reloaded and read back, no SQL write. `smart-gemini-decision`
+added. Agent-level and typed-decision runtime qualification remain known limits.

@@ -354,7 +354,7 @@ pub fn parse_spatial(
         };
         let allowed: &[&str] = match task {
             SpatialTask::Point => &["point", "label"],
-            SpatialTask::Boxes => &["label", "y", "x", "y2", "x2"],
+            SpatialTask::Boxes => &["label", "y", "x", "y2", "x2", "box_2d"],
             SpatialTask::Trajectory => &["step", "point", "action"],
         };
         for field in object.keys() {
@@ -373,10 +373,56 @@ pub fn parse_spatial(
                 validated.push(json!({ "point": point, "label": object["label"] }));
             }
             SpatialTask::Boxes => {
-                let y = read_coordinate(object, index, "y")?;
-                let x = read_coordinate(object, index, "x")?;
-                let y2 = read_coordinate(object, index, "y2")?;
-                let x2 = read_coordinate(object, index, "x2")?;
+                let box_2d = object.get("box_2d");
+                let has_individual = ["y", "x", "y2", "x2"]
+                    .iter()
+                    .any(|field| object.get(*field).is_some());
+                let (y, x, y2, x2) = match box_2d {
+                    // ER-2 native format: [ymin, xmin, ymax, xmax], normalized 0..=1000.
+                    Some(Value::Array(coords)) if coords.len() == 4 => {
+                        if has_individual {
+                            return Err(SpatialInvalid::UnknownField {
+                                index,
+                                field: has_individual_field(object),
+                            });
+                        }
+                        let read = |coord: &Value, field: &str| -> Result<i64, SpatialInvalid> {
+                            match coord.as_i64() {
+                                Some(number) if (0..=1000).contains(&number) => Ok(number),
+                                _ => Err(SpatialInvalid::BadCoordinate {
+                                    index,
+                                    field: field.to_string(),
+                                    value: coord.to_string(),
+                                }),
+                            }
+                        };
+                        let y = read(&coords[0], "box_2d[0]")?;
+                        let x = read(&coords[1], "box_2d[1]")?;
+                        let y2 = read(&coords[2], "box_2d[2]")?;
+                        let x2 = read(&coords[3], "box_2d[3]")?;
+                        (y, x, y2, x2)
+                    }
+                    Some(_) => {
+                        return Err(SpatialInvalid::BadCoordinate {
+                            index,
+                            field: "box_2d".to_string(),
+                            value: box_2d.unwrap().to_string(),
+                        });
+                    }
+                    None => {
+                        if !has_individual {
+                            return Err(SpatialInvalid::MissingField {
+                                index,
+                                field: "y",
+                            });
+                        }
+                        let y = read_coordinate(object, index, "y")?;
+                        let x = read_coordinate(object, index, "x")?;
+                        let y2 = read_coordinate(object, index, "y2")?;
+                        let x2 = read_coordinate(object, index, "x2")?;
+                        (y, x, y2, x2)
+                    }
+                };
                 if y2 < y || x2 < x {
                     return Err(SpatialInvalid::InvertedBox { index });
                 }
@@ -444,6 +490,18 @@ fn read_coordinate(
             value: value.to_string(),
         }),
     }
+}
+
+/// Which of the individual box fields `y`, `x`, `y2`, `x2` is present in this object.
+///
+/// Used to refuse a mix of the native `box_2d` array and the declared coordinate fields.
+fn has_individual_field(object: &serde_json::Map<String, Value>) -> String {
+    for field in ["y", "x", "y2", "x2"] {
+        if object.get(field).is_some() {
+            return field.to_string();
+        }
+    }
+    "y".to_string() // unreachable when called only with has_individual == true
 }
 
 fn read_point(
@@ -868,6 +926,44 @@ mod tests {
         )
         .expect_err("inverted");
         assert!(matches!(invalid, SpatialInvalid::InvertedBox { index: 0 }));
+    }
+
+    #[test]
+    fn a_native_box_2d_answer_is_accepted_and_normalized() {
+        // ER-2 returns bounding boxes as [ymin, xmin, ymax, xmax], normalized 0..=1000.
+        let items = parse_spatial(
+            SpatialTask::Boxes,
+            r#"[{"label":"cup","box_2d":[100,200,300,400]}]"#,
+            10,
+        )
+        .expect("valid native box_2d");
+        assert_eq!(
+            items[0],
+            json!({"label":"cup","y":100,"x":200,"y2":300,"x2":400})
+        );
+    }
+
+    #[test]
+    fn a_box_2d_out_of_range_is_refused() {
+        let invalid = parse_spatial(
+            SpatialTask::Boxes,
+            r#"[{"label":"cup","box_2d":[100,200,1200,400]}]"#,
+            10,
+        )
+        .expect_err("out of range");
+        assert!(matches!(invalid, SpatialInvalid::BadCoordinate { .. }));
+    }
+
+    #[test]
+    fn a_box_with_both_box_2d_and_fields_is_refused() {
+        // deny_unknown_fields is strict: mixing native and declared forms is not allowed.
+        let invalid = parse_spatial(
+            SpatialTask::Boxes,
+            r#"[{"label":"cup","box_2d":[100,200,300,400],"y":100,"x":200,"y2":300,"x2":400}]"#,
+            10,
+        )
+        .expect_err("mixed forms are not allowed");
+        assert!(matches!(invalid, SpatialInvalid::UnknownField { .. }));
     }
 
     #[test]

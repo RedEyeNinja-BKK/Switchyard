@@ -93,14 +93,17 @@ impl RoutedLlmClient for Stub {
             Behaviour::ReplayRefusal => Err(LlmClientError::UpstreamHttp {
                 status: http::StatusCode::BAD_REQUEST,
                 body: REPLAY_REFUSAL.to_string(),
+                retry_after_secs: None,
             }),
             Behaviour::Malformed => Err(LlmClientError::UpstreamHttp {
                 status: http::StatusCode::BAD_REQUEST,
                 body: GENERIC_REFUSAL.to_string(),
+                retry_after_secs: None,
             }),
             Behaviour::RateLimited => Err(LlmClientError::UpstreamHttp {
                 status: http::StatusCode::TOO_MANY_REQUESTS,
                 body: r#"{"error":{"message":"rate limit exceeded"}}"#.to_string(),
+                retry_after_secs: None,
             }),
         }
     }

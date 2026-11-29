@@ -175,3 +175,42 @@ byte-exactly in this directory and were not edited.
 Nothing was promoted and nothing was activated; binary activation still requires an owner GO naming the
 hash. The earlier packet over `f3b743f5` (binary `3f72ab74…`, manifest `f3b743f5…`, 137,957 B) is obsolete
 and must not be deployed.
+
+## P11 round D - retry recovery handoff and allowance/spatial candidate (2026-11-29)
+
+Terminal record: `RECEIPT-20261129-D.md`. R-B1 evidence: `rb1-v2/`. Production unchanged.
+
+### Switchyard source
+
+| Candidate | Source | Binary | Bytes | State |
+|---|---|---|---|---|
+| Protected vision (deployed) | `3f72ab74` | `0222872a…` | 31,276,304 | deployed, release `20261128T200050Z-0222872abcaecff1-02587e3e` |
+| Authorised retry (R-B2) | `3e97812` | `f817a97e…` | 31,334,776 | staged, validated earlier (P9 55/55) |
+| Allowance + box_2d | `f155047` on `fix/p11-allowance-cap-and-box2d` | `57d8c8fa…` | 31,330,328 | staged only; separate candidate |
+
+`f155047` fixes two live allowance defects (position-aware media estimate; immutable decay anchor),
+replaces the fixture that asserted the old skip, and adds box_2d boundary fixtures without a contract
+change. Workspace 70 suites / 2,102 passed / 0 failed / 1 ignored; allowance 56/56; robotics 23/23;
+mutation controls kill both reintroduced defects. `request_fit.rs` also gains the bare-string payload
+correction from `b48dd32`, so it differs from the deployed vision binary (+7/−1) and travels only with
+this candidate.
+
+Historical 812K attribution: **UNKNOWN**. Neither live decision log contains 812,000/817,087; the
+nearest logged rows are ~3.67M estimates on `smart` at 2026-11-25T21:35Z and one 724,101-token row at
+2026-11-25T21:31:54.739Z. The 1,107-token A/B establishes only that request. No reconstruction.
+
+### Turnstone retry runtime (R-B1) - staged, not applied
+
+Installer `f5501cdd…`, probes `7693565b…`/`d131c28f…`, payload `0ed8eb64…`, tarball `b026da53…`
+(13,529,865 B). Implements the §D gates: root-owned install path, payload/stage trust, complete
+manifest and inventory pins (`ed4ca744…`/`12a7afee…`, 516 entries), recorded actual bases, empty-setting
+probe as the service account, drain gate, error-counting rollback, in-use slot protection, 90 s/unit.
+Tests: refusal suite 9/9; 119 passed in each slot from the extracted tarball with import origin
+asserted; paired regression 40/40 and 58/58 against `f817a97e`.
+
+The setting stays absent; R-B2 and R-B3 follow R-B1 health and are not executed.
+
+### Registry
+
+107 → 104 through the console admin API, five nodes reloaded and read back, no SQL write. `smart-gemini-decision`
+added. Agent-level and typed-decision runtime qualification remain known limits.

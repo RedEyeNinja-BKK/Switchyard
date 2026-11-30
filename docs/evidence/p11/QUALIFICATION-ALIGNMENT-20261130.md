@@ -110,9 +110,10 @@ yet, so no V9 claim is made.
    Direct alias/role metadata for owner Particle and the 10-leaf smart-route
    must be reconciled in the runtime DB or a separate explicit provisioning
    path; no false repository claim is made.
-4. **Retry-contract staging consolidation.** The existing 48/48 harness
-   evidence is not to be rerun; a consolidated receipt still needs to reference
-   it if this work is folded into a broader closure.
+4. **Retry-contract status correction.** The retry programme is already deployed
+   and closed (R-B1/B2/B3, R2 comment `7252031859`). Historical harness numbers
+   are evidence only; do not restage, retest, redeploy or roll it back. The final
+   receipt should state the closed status, not an activation hold.
 5. **V9 topology/account delta.** Not written. Needs a separately verified
    payload and CAS write if still required.
 6. **Visual rendering check of panel 12008.** Structural readback is proven;

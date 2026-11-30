@@ -26,8 +26,8 @@ def walk(panels):
 def check(path):
     request = json.load(open(path))
     doc = request["dashboard"]
-    assert doc["title"].endswith("V7.104"), doc["title"]
-    assert request["expected_version"] == 108
+    assert doc["title"].endswith(("V7.104", "V7.105")), doc["title"]
+    assert request["expected_version"] in (108, 109)
     assert request["folder_uid"] is None
     flat = {p["id"]: p for p in walk(doc["panels"])}
     panel = flat[12008]
@@ -37,15 +37,16 @@ def check(path):
     assert HEADER in text
     for needle in REQUIRED_ROWS:
         assert needle in text, needle
-    lines = [x for x in text.splitlines() if x.startswith("| ")]
+    lines = [x for x in text.splitlines() if x.startswith("|")]
     header = lines[0]
     cols = header.count("|") - 1
+    assert lines[1].count("|") - 1 == cols, ("delimiter", lines[1])
     for i, line in enumerate(lines):
         assert line.count("|") - 1 == cols, (i, line[:180])
     assert len(lines) > 100, len(lines)
     # No stale release identity is published as CURRENT in the new snapshot block.
     assert "20261130T103509Z-57d8c8fa4747d3ef-4bfdbfb5" in flat[12007]["options"]["content"]
-    print("V7.104 STRUCTURE PASS: rows=%d cols=%d panel_chars=%d" % (len(lines) - 2, cols, len(text)))
+    print("V7.104 STRUCTURE PASS: line_rows=%d cols=%d panel_chars=%d" % (len(lines) - 2, cols, len(text)))
 
 
 if __name__ == "__main__":

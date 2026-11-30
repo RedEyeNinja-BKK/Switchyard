@@ -226,7 +226,7 @@ def hierarchy_table(manifest):
         "robotics, transcription and rerank are separate protocols and are never chat candidates.",
         "",
         "| Client_Tier | Composite_Tier | Grouped_Tier | Direct_Tier | Native_Target / Ctx / Account / Order | Capability / transport | Qualification / eligibility |",
-        "|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|",
     ]
     for row in rows:
         kind, name, composite, grouped, direct, native, ctx, account, order, caps, qual = row

@@ -11,6 +11,7 @@ This ledger holds the P11 history and media record so the live dashboard's panel
 | `20261127T091816Z-aaf1bec88835acac-c635222b` | `c635222b…` | **Ultra admitted** — `direct-openrouter-nemotron-3-ultra-free` added; `smart-openrouter-free` became 4 leaves (12 = 5/4/1/2) |
 | `20261128T002506Z-6a8209f97101563b-18b377cd` | `18b377cd…` (133,736 B) | **P11 functional cleanup** — removed `vc-paid-core`, `VC_Paid`, `tier1-decision`, `smart-nt-bounded-trial`; `google-decision` reconciled into `smart-gemini-decision`; composites 3→1, decision lanes 5→4 |
 | `20261128T020526Z-6a8209f97101563b-79286007` | `79286007…` (133,673 B) | **CURRENT — P11 ultra-out**: Ultra removed from automatic dispatch; 11 = 5/3/1/2 |
+| `20261201T080100Z-57d8c8fa4747d3ef-abaee718` | `abaee718…` (146,136 B) | **CURRENT - cloud-only smart-decision**: `smart-decision` capability_first composition narrowed to `smart-gemini-decision` + `smartfree-decision`; `smartlocal-decision` and both HTPC targets retained for explicit local use. Config-only; binary `57d8c8fa…` unchanged; rollback target `20261130T103509Z-…-4bfdbfb5`. |
 
 ## What the Ultra removal changed (2026-11-28)
 

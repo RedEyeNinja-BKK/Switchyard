@@ -29,8 +29,8 @@ MUTANTS = [
     ),
     (
         "M2 a constituent lane dropped from the pool",
-        'children = ["smartlocal-decision", "smartfree-decision", "google-decision"]',
-        'children = ["smartlocal-decision", "smartfree-decision"]',
+        'children = ["smart-gemini-decision", "smartfree-decision"]',
+        'children = ["smartfree-decision"]',
         "R2",
     ),
     (
@@ -53,9 +53,9 @@ MUTANTS = [
         "R5",
     ),
     (
-        "M6 legacy ordered tier reordered",
-        'children = ["smartfree-decision", "smartlocal-decision"]',
-        'children = ["smartlocal-decision", "smartfree-decision"]',
+        "M6 explicit-local HTPC lane removed",
+        '[decision_lanes.smartlocal-decision]\ntargets = ["direct-htpc-jev-style", "direct-htpc-laya"]',
+        '[decision_lanes.smartlocal-decision]\ntargets = []',
         "R6",
     ),
     (

@@ -12,20 +12,19 @@ Checks:
 
   R1  `decision_lane_composition.smart-decision` exists and declares
       `selection = "capability_first"`.
-  R2  Its children are exactly the named constituents: `smartlocal-decision`,
-      `smartfree-decision`, `google-decision`.
+  R2  Its children are exactly the two cloud decision lanes:
+      `smart-gemini-decision`, `smartfree-decision`.
   R3  Every child resolves to a leaf lane that owns at least one target, and
       every reachable target declares a decision transport.
   R4  Exactly ONE OpenRouter decision target is reachable from the pool, and it
       is named `direct-openrouter-span-01-lite`.
   R5  No reachable target authenticates with a Stephen credential.
-  R6  `tier1-decision` still exists, still selects in declared order, and still
-      names its original children.
+  R6  `smartlocal-decision` and both HTPC direct decision targets remain
+      declared for explicit local use, although they are no longer pool children.
   R7  The pre-existing lanes (`smartlocal-decision`, `smartfree-decision`,
-      `google-decision`, `ST_Decisions`) and `default_decision_lane` are byte-for-
-      byte what is deployed.
-  R8  The pool is not a renamed two-provider pair: every named child contributes
-      at least one physical target.
+      `smart-gemini-decision`, `ST_Decisions`) and `default_decision_lane` are
+      byte-for-byte what is deployed.
+  R8  Both named children contribute at least one physical target.
   R9  Every reachable pool target declares a state form it can actually serve,
       and a target speaking Google's decision transport declares the plain-string
       form its live service was measured to accept (2026-11-22). A pool member
@@ -44,10 +43,8 @@ import sys
 import tomllib
 
 SMART = "smart-decision"
-REQUIRED_CHILDREN = ("smartlocal-decision", "smartfree-decision", "google-decision")
-SEPARATE_LANES = ("smartlocal-decision", "smartfree-decision", "google-decision", "ST_Decisions")
-LEGACY_TIER = "tier1-decision"
-LEGACY_TIER_CHILDREN = ["smartfree-decision", "smartlocal-decision"]
+REQUIRED_CHILDREN = ("smart-gemini-decision", "smartfree-decision")
+SEPARATE_LANES = ("smartlocal-decision", "smartfree-decision", "smart-gemini-decision", "ST_Decisions")
 SPAN = "direct-openrouter-span-01-lite"
 OR_TRANSPORT = "open_router_alpha"
 GOOGLE_TRANSPORT = "google_decisions"
@@ -160,17 +157,18 @@ def main() -> int:
             stephen.append(f"{name} uses llm_client {client}")
     check("R5", not stephen, f"Stephen's account is not part of this pool: {stephen}")
 
-    # R6 -- the ordered legacy tier keeps its meaning.
-    legacy = composition.get(LEGACY_TIER)
-    legacy_children = list(legacy.get("children", [])) if legacy else None
+    # R6 -- the protected explicit-local lanes stay declared with their targets.
+    # smartlocal-decision is no longer a smart-decision child, but it and both HTPC
+    # decision targets must remain addressable for explicit local use.
+    local_lane = lanes.get("smartlocal-decision")
+    local_targets = list(local_lane.get("targets", [])) if local_lane else []
+    htpc_targets = {"direct-htpc-jev-style", "direct-htpc-laya"}
     check(
         "R6",
-        legacy is not None
-        and legacy.get("selection", "ordered") == "ordered"
-        and legacy_children == LEGACY_TIER_CHILDREN,
-        f"{LEGACY_TIER} must stay an ordered composition of {LEGACY_TIER_CHILDREN}; "
-        f"found selection={None if legacy is None else legacy.get('selection')!r} "
-        f"children={legacy_children}",
+        local_targets == ["direct-htpc-jev-style", "direct-htpc-laya"]
+        and htpc_targets.issubset(targets),
+        "smartlocal-decision must stay declared with both HTPC targets for explicit use; "
+        f"found targets={local_targets}",
     )
 
     # R7 -- existing lanes and the default are untouched.

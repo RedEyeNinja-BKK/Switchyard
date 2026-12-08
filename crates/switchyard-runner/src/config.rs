@@ -16,7 +16,8 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use switchyard_llm_client::{
     AdmissionMargin, AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES,
-    DailyRequestAllowance, DayBoundary, GovernorKey, HttpBackendConfig, ModelConfig,
+    DailyRequestAllowance, DayBoundary, DecisionBudget, DecisionBudgets, GovernorKey,
+    HttpBackendConfig, ModelConfig,
     OpenAiDecisionClient, PacedQuota, QuotaGovernor, ResponsesReasoningPolicy, SpendTier,
     SystemOneClient, TranslatingLlmClient, WindowLimits,
 };
@@ -176,6 +177,105 @@ pub(crate) struct QuotaConfig {
     pub(crate) state_dir: std::path::PathBuf,
 }
 
+/// Builds the single daily ledger shared by generation and decision targets.
+///
+/// Extracted so the two target kinds provably construct counters the same way: one ledger per
+/// (quota group, counter model), one limit per counter, and a fail-closed refusal when a
+/// declared budget cannot be attached. Duplicating this logic for decision targets is how the
+/// second path would come to count differently from the first.
+struct AllowanceBuilder<'a> {
+    quota: Option<&'a QuotaConfig>,
+    allowances: HashMap<(String, ModelId), Arc<DailyRequestAllowance>>,
+    limits: HashMap<(String, ModelId), (u64, String)>,
+}
+
+impl<'a> AllowanceBuilder<'a> {
+    fn new(quota: Option<&'a QuotaConfig>) -> Self {
+        Self {
+            quota,
+            allowances: HashMap::new(),
+            limits: HashMap::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // Each argument is one declaration field, mirrored from config.
+    fn add(
+        &mut self,
+        target_name: &str,
+        kind: &str,
+        limit: u64,
+        group: String,
+        key: (String, ModelId),
+        scope: QuotaScopeConfig,
+        reset: QuotaResetConfig,
+        provider_id: &ModelId,
+    ) -> RunnerResult<()> {
+        if limit == 0 {
+            return Err(RunnerError::configuration(format!(
+                "{kind} {target_name} daily_request_limit must be at least 1"
+            )));
+        }
+        let quota = self.quota.ok_or_else(|| {
+            RunnerError::configuration(format!(
+                "{kind} {target_name} declares daily_request_limit but the deployment \
+                 configures no [quota] state_dir; a daily budget has to be counted to be \
+                 enforced"
+            ))
+        })?;
+        let (counter_model, path) = match scope {
+            QuotaScopeConfig::Account => (
+                ModelId::from(switchyard_llm_client::ACCOUNT_SCOPE_MODEL),
+                switchyard_llm_client::account_allowance_path(&quota.state_dir, &group),
+            ),
+            QuotaScopeConfig::Model => (
+                provider_id.clone(),
+                switchyard_llm_client::allowance_path(
+                    &quota.state_dir,
+                    &group,
+                    provider_id.as_str(),
+                ),
+            ),
+        };
+        debug_assert_eq!(key.1, counter_model);
+        match self.limits.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(existing) => {
+                let (first_limit, first_name) = existing.get();
+                if *first_limit != limit {
+                    return Err(RunnerError::configuration(format!(
+                        "targets {first_name} and {target_name} draw on the same daily \
+                         counter ({}) in quota group {group} but declare different \
+                         daily_request_limit values ({first_limit} and {limit}); one \
+                         counter serves one budget, so state it once",
+                        counter_model.as_str()
+                    )));
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert((limit, target_name.to_owned()));
+                let boundary = match reset {
+                    QuotaResetConfig::Pacific => DayBoundary::Pacific,
+                    QuotaResetConfig::Utc => DayBoundary::Utc,
+                };
+                self.allowances.insert(
+                    key,
+                    Arc::new(DailyRequestAllowance::new_on(
+                        group,
+                        counter_model,
+                        limit,
+                        path,
+                        boundary,
+                    )),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> HashMap<(String, ModelId), Arc<DailyRequestAllowance>> {
+        self.allowances
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct RouteConfig {
     pub(crate) id: ModelId,
@@ -186,6 +286,119 @@ pub(crate) struct RouteConfig {
     algorithm: AlgorithmSpec,
     infra: Option<libsy::InfraPolicy>,
     eligibility: Option<TargetEligibilityConfig>,
+    /// The route's declared terminal legs, in escalation order.
+    ///
+    /// Absent by default, which is exactly native's behaviour. A route that declares one opts
+    /// into the terminal boundary; every other route keeps native's single-pool semantics.
+    terminal_fallback: Option<TerminalFallback>,
+    /// Which evidence may spend `terminal_fallback`.
+    ///
+    /// Only meaningful beside a declared leg: configuration refuses the policy without one,
+    /// because a policy that governs nothing reads as a guarantee it cannot provide.
+    terminal_policy: Option<TerminalPolicy>,
+    /// The policy governing each tier's own boundary.
+    ///
+    /// Aligned with the tiers and validated at load. An absent or short list is never a silent
+    /// downgrade to the route policy: configuration refuses a count that does not match, so a
+    /// route either declares every boundary or none.
+    terminal_policies: Option<Vec<TerminalPolicy>>,
+}
+
+/// One declared terminal leg: a single target, or one tier whose members are peers.
+///
+/// Untagged so the manifest stays readable. This is the INNER shape - what one tier is - and it
+/// is only ever reached through [`TerminalFallback::Tiered`], so seeing `One` here never means
+/// "a separate tier", only "a tier written without brackets".
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub(crate) enum TerminalTierSpec {
+    /// A tier of one target.
+    One(String),
+    /// One tier whose members are peers of each other.
+    Many(Vec<String>),
+}
+
+impl TerminalTierSpec {
+    /// The target names in this tier, in declared order.
+    fn names(&self) -> Vec<&str> {
+        match self {
+            Self::One(name) => vec![name.as_str()],
+            Self::Many(names) => names.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
+/// A route's declared terminal legs, and whether their order means anything.
+///
+/// Untagged so that every manifest written before tiers existed keeps its meaning exactly. The
+/// distinction is not cosmetic and it is not inferable from the inner type: if this enum did not
+/// exist, `["a", "b"]` would deserialise as *two* tiers of one target each, and a route that
+/// declares two peers would silently become an escalation from `a` to `b`. Peerage inside one
+/// set is decided by the route's own selection policy; only the nested form orders legs, and
+/// only the nested form makes a leg wait for its predecessor.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub(crate) enum TerminalFallback {
+    /// The historical shape: one leg, whose members are peers of one another.
+    Flat(Vec<String>),
+    /// Declared escalation order: a tier is reachable only once its predecessor is proved out.
+    Tiered(Vec<TerminalTierSpec>),
+}
+
+impl TerminalFallback {
+    /// The declaration as ordered tiers, flattening the historical one-leg shape into a single
+    /// tier so every reader sees one representation.
+    fn tiers(&self) -> Vec<TerminalTierSpec> {
+        match self {
+            Self::Flat(names) => vec![TerminalTierSpec::Many(names.clone())],
+            Self::Tiered(tiers) => tiers.clone(),
+        }
+    }
+
+    /// Every declared target name, in declaration order.
+    fn name_refs(&self) -> Vec<&str> {
+        match self {
+            Self::Flat(names) => names.iter().map(String::as_str).collect(),
+            Self::Tiered(tiers) => tiers.iter().flat_map(TerminalTierSpec::names).collect(),
+        }
+    }
+}
+
+/// Which evidence may spend a route's declared terminal fallback.
+///
+/// A terminal leg exists so that one specific kind of failure does not become the caller's
+/// problem. Which kind is a policy decision, and it is not the same decision for every lane: a
+/// provider-neutral pool escalates on "nothing in this pool can answer right now", while a lane
+/// built to work inside a free allowance escalates only when that allowance is spent.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TerminalPolicy {
+    /// Any capacity or availability failure of the whole pool, or a pool wholly covered by a
+    /// credential block. The historical rule; every route that declares no policy keeps it.
+    #[default]
+    Capacity,
+    /// Quota evidence only: the terminal leg is spent when the primary pool is demonstrably out
+    /// of allowance or throttled, and never on an outage, a timeout, a transport fault or a
+    /// credential/permission failure. Those say the deployment cannot reach the pool, not that
+    /// the pool's free allowance ran out, and the terminal leg is reserved for the second case.
+    QuotaOnly,
+    /// Capacity or availability failure of the whole pool, but never a credential refusal and
+    /// never a fault about this deployment's accounting or this request's size.
+    Availability,
+    /// Allowance evidence only, in the strictest sense: the terminal leg is spent when every
+    /// primary leg reports that an allowance domain is *exhausted*, and on nothing else.
+    AllowanceOnly,
+}
+
+impl From<TerminalPolicy> for switchyard_llm_client::TerminalPolicy {
+    fn from(policy: TerminalPolicy) -> Self {
+        match policy {
+            TerminalPolicy::Capacity => Self::Capacity,
+            TerminalPolicy::QuotaOnly => Self::QuotaOnly,
+            TerminalPolicy::Availability => Self::Availability,
+            TerminalPolicy::AllowanceOnly => Self::AllowanceOnly,
+        }
+    }
 }
 
 /// A route's algorithm and model groups with their source configuration.
@@ -374,6 +587,13 @@ impl<'de> Deserialize<'de> for RouteConfig {
         let vision = take_optional(&mut table, "vision")?;
         let infra = take_optional(&mut table, "infra")?;
         let eligibility = take_optional(&mut table, "eligibility")?;
+        // Removed *before* the algorithm sees the table: `AlgorithmSpec` is a flattened,
+        // `deny_unknown_fields` enum, so a leftover `terminal` key would be read as an unknown
+        // algorithm field and the deployment would refuse to load. It is not part of the
+        // algorithm either -- the terminal tier is a separate lane the route owns.
+        let terminal_fallback = take_optional(&mut table, "terminal_fallback")?;
+        let terminal_policy = take_optional(&mut table, "terminal_policy")?;
+        let terminal_policies = take_optional(&mut table, "terminal_policies")?;
         let algorithm = AlgorithmSpec::deserialize(toml::Value::Table(table))
             .map_err(serde::de::Error::custom)?;
         Ok(Self {
@@ -385,6 +605,9 @@ impl<'de> Deserialize<'de> for RouteConfig {
             algorithm,
             infra,
             eligibility,
+            terminal_fallback,
+            terminal_policy,
+            terminal_policies,
         })
     }
 }
@@ -872,7 +1095,8 @@ impl DeploymentConfig {
             &governor,
             &allowances,
         )?);
-        let decision_clients = Arc::new(self.build_decision_clients(&mut provider_api_keys)?);
+        let decision_clients =
+            Arc::new(self.build_decision_clients(&mut provider_api_keys, &allowances, &governor)?);
         let fallback_base_url = self.fallback_base_url()?;
         let mut routes = Vec::with_capacity(self.routes.len());
         let mut model_properties_probes = BTreeMap::new();
@@ -906,6 +1130,13 @@ impl DeploymentConfig {
                 &clients,
                 Some((algorithm, models)),
             )?;
+            // Captured before the lane moves into the route: the terminal tier's declared domains
+            // are claims about the *primary* pool, so validating them needs the primary model set
+            // and not the terminal lane's.
+            let primary_models = standard
+                .models
+                .models_for(&switchyard_protocol::Category::Any)
+                .to_vec();
             // Judges are included so a judge answer maps to its provider model too.
             let mut target_names = callable_targets(&config.algorithm);
             if let Some(eligibility) = &config.eligibility {
@@ -923,6 +1154,98 @@ impl DeploymentConfig {
                 .collect();
             let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets)
                 .with_infra(config.infra.clone());
+            // A policy with no leg to govern reads as a guarantee it cannot provide: the
+            // operator sees "availability" and believes a boundary is enforced, while the route
+            // has nowhere to cross to. Refused before the declaration is read, so the two can
+            // never be loaded apart.
+            if config.terminal_fallback.is_none() {
+                if config.terminal_policy.is_some() {
+                    return Err(RunnerError::configuration(format!(
+                        "route {route_name} declares terminal_policy but no terminal_fallback; a \
+                         policy that governs no leg would read as a guarantee it cannot provide"
+                    )));
+                }
+                if config.terminal_policies.is_some() {
+                    return Err(RunnerError::configuration(format!(
+                        "route {route_name} declares terminal_policies but no terminal_fallback; a \
+                         policy that governs no leg would read as a guarantee it cannot provide"
+                    )));
+                }
+            }
+            // A terminal tier is built from its own lane, exactly as the standard lane is, so the
+            // terminal targets get the same credential resolution, decision clients and runtime
+            // model groups as any other lane. Nothing about the primary lane changes.
+            if let Some(declaration) = &config.terminal_fallback {
+                let tiers = self.validate_terminal_fallback(route_name, config, declaration)?;
+                let mut terminal_tiers = Vec::with_capacity(tiers.len());
+                for members in &tiers {
+                    // Each tier is built as its own lane over the SAME client set and the SAME
+                    // runtime-model groups as the primary lane. A terminal leg is an ordinary
+                    // target of this route, not a second algorithm: it must get the same
+                    // credential resolution, decision clients and accounting as any ranked
+                    // candidate, or the leg would be reached without the admission and block
+                    // machinery that protects every other one.
+                    let spec = AlgorithmSpec::Passthrough {
+                        target: members[0].as_str().to_owned(),
+                        candidates: members[1..]
+                            .iter()
+                            .map(|id| id.as_str().to_owned())
+                            .collect(),
+                        subagents: None,
+                    };
+                    let names = spec.callable_target_names();
+                    let targets = self.resolve_named_targets(&names)?;
+                    let decisions = self.resolve_decision_targets(
+                        route_name,
+                        &spec,
+                        &TargetOverrides::new(),
+                        &decision_clients,
+                    )?;
+                    let (lane, _) = self.build_lane(
+                        route_name,
+                        &spec,
+                        &targets,
+                        &decisions,
+                        &clients,
+                        None,
+                    )?;
+                    terminal_tiers.push(Arc::new(lane));
+                }
+                let policies = match &config.terminal_policies {
+                    Some(policies) => policies.iter().copied().map(Into::into).collect(),
+                    None => Vec::new(),
+                };
+                // The counters governing the primary models, resolved through the same
+                // derivation the LLM path used to build them. Read-only here: the strict policy
+                // asks each counter its own three-state question rather than inferring an answer
+                // from a trace.
+                //
+                // Resolved over the whole capable set, not only declared members, because a
+                // route that declares no groups is judged as one implicit domain spanning every
+                // capable model. A map built only from declarations would be empty in exactly
+                // that case, so every allowance_spent answer would be false and `allowance_only`
+                // could never authorize its tier - a policy that loads without error and
+                // silently never fires.
+                //
+                // A model with no counter stays absent. Absence is unknown, never spent: a
+                // metered target has no daily allowance to exhaust, so its exhaustion can only
+                // come from the provider's own answer inside a request.
+                let mut terminal_allowances = HashMap::with_capacity(primary_models.len());
+                for model in &primary_models {
+                    if let Some(allowance) = self.target_allowance(model.as_str(), &allowances) {
+                        terminal_allowances.insert(model.clone(), Arc::clone(allowance));
+                    }
+                }
+                route = route.with_terminal_tiers(
+                    terminal_tiers,
+                    config.terminal_policy.unwrap_or_default().into(),
+                    policies,
+                );
+                route = route.with_allowance_evidence(
+                    Arc::new(terminal_allowances),
+                    vec![primary_models.clone()],
+                );
+            }
             if let Some(eligibility) = &config.eligibility {
                 let policy = EligibilityPolicy::new(
                     eligibility.require_explicit_requirements,
@@ -1003,6 +1326,108 @@ impl DeploymentConfig {
             }
         }
         Ok(())
+    }
+
+    /// The targets behind an explicit list of names.
+    ///
+    /// `resolve_lane_targets` derives its names from an algorithm spec, which is the wrong
+    /// direction for a terminal tier: the tier is a declared set of targets, and its lane is
+    /// synthesised from them. Resolving the names directly keeps the declaration authoritative
+    /// and means a typo is a load error rather than a silently shorter tier.
+    fn resolve_named_targets<'a>(&'a self, names: &[&'a str]) -> RunnerResult<LaneTargets<'a>> {
+        names
+            .iter()
+            .map(|name| {
+                let (resolved_name, config) =
+                    self.targets.get_key_value(*name).ok_or_else(|| {
+                        RunnerError::configuration(format!(
+                            "route references unknown target {name}"
+                        ))
+                    })?;
+                Ok((
+                    *name,
+                    ResolvedLlmTarget {
+                        name: resolved_name.as_str(),
+                        config,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Resolves and validates a route's declared terminal legs.
+    ///
+    /// The declaration is checked against the route's own candidate list rather than trusted:
+    /// a terminal leg that is also a candidate would be ranked with its peers and would serve
+    /// whenever the pool was merely busy, which is the escalation the tier exists to prevent.
+    /// Every refusal here names the route and the offending target, because a terminal tier that
+    /// silently loses a leg is indistinguishable from one that never had it.
+    fn validate_terminal_fallback(
+        &self,
+        route_name: &str,
+        config: &RouteConfig,
+        declaration: &TerminalFallback,
+    ) -> RunnerResult<Vec<Vec<ModelId>>> {
+        let tiers = declaration.tiers();
+        if tiers.is_empty() {
+            return Err(RunnerError::configuration(format!(
+                "route {route_name} declares terminal_fallback but names no target"
+            )));
+        }
+        // A boundary policy is aligned with the tiers it governs. Declaring fewer policies than
+        // tiers would silently leave the rest on the route policy, and declaring more would name
+        // a boundary that does not exist; both are states an operator cannot read back, so both
+        // are refused.
+        if let Some(policies) = &config.terminal_policies
+            && policies.len() != tiers.len()
+        {
+            return Err(RunnerError::configuration(format!(
+                "route {route_name} declares {} terminal_policies for {} terminal tiers; a \
+                 boundary policy must state one value per tier",
+                policies.len(),
+                tiers.len()
+            )));
+        }
+        let candidates = config.callable_target_names();
+        let mut resolved: Vec<Vec<ModelId>> = Vec::new();
+        // Duplicates are refused across the whole declaration, not just inside one tier: a
+        // target named twice would be tried twice under two different exhaustion claims, and the
+        // second attempt would repeat a call the first one already made.
+        let mut seen: Vec<ModelId> = Vec::new();
+        for (index, tier) in tiers.iter().enumerate() {
+            let names = tier.names();
+            if names.is_empty() {
+                return Err(RunnerError::configuration(format!(
+                    "route {route_name} terminal_fallback tier {} names no target; an empty tier \
+                     would escalate past a leg that was never consulted",
+                    index + 1
+                )));
+            }
+            let mut tier_ids: Vec<ModelId> = Vec::new();
+            for name in names {
+                let Some(target) = self.targets.get(name) else {
+                    return Err(RunnerError::configuration(format!(
+                        "route {route_name} terminal_fallback names unknown target {name}"
+                    )));
+                };
+                if candidates.contains(&name) {
+                    return Err(RunnerError::configuration(format!(
+                        "route {route_name} terminal_fallback names {name}, which is also a \
+                         candidate; a terminal leg must not be ranked with the primary pool, or \
+                         it would serve whenever that pool was merely busy"
+                    )));
+                }
+                if seen.contains(&target.id) {
+                    return Err(RunnerError::configuration(format!(
+                        "route {route_name} terminal_fallback names {name} more than once"
+                    )));
+                }
+                seen.push(target.id.clone());
+                tier_ids.push(target.id.clone());
+            }
+            resolved.push(tier_ids);
+        }
+        Ok(resolved)
     }
 
     fn resolve_lane_targets<'a>(
@@ -1306,6 +1731,113 @@ impl DeploymentConfig {
         )))
     }
 
+    // ------------------------------------------------ decision-target budget resolution
+    //
+    // A judge or typed-Decision call is a provider request against the same account the LLM
+    // path draws on, so it must be counted from the same ledger. These resolvers mirror the
+    // LLM ones rather than introducing a second counting scheme: `build_allowances` creates
+    // one `Arc<DailyRequestAllowance>` per (quota group, counter model) and both target kinds
+    // look their handle up through the *same* map, so a decision target sharing a group and
+    // counter model with an LLM target shares its counter rather than getting a second one.
+
+    /// The quota group a decision target's budgets belong to.
+    fn decision_allowance_group(&self, target: &DecisionTargetConfig) -> String {
+        target
+            .quota_group
+            .clone()
+            .or_else(|| {
+                self.decision_clients
+                    .get(&target.decision_client)
+                    .and_then(|client| client.quota_group.clone())
+            })
+            .unwrap_or_else(|| target.decision_client.clone())
+    }
+
+    /// Whether a decision target's daily counter covers the whole credential or one model.
+    fn decision_quota_scope(&self, target: &DecisionTargetConfig) -> QuotaScopeConfig {
+        target
+            .quota_scope
+            .or_else(|| {
+                self.decision_clients
+                    .get(&target.decision_client)
+                    .and_then(|client| client.quota_scope)
+            })
+            .unwrap_or_default()
+    }
+
+    /// The day boundary a decision target's counter uses.
+    fn decision_quota_reset(&self, target: &DecisionTargetConfig) -> QuotaResetConfig {
+        target
+            .quota_reset
+            .or_else(|| {
+                self.decision_clients
+                    .get(&target.decision_client)
+                    .and_then(|client| client.quota_reset)
+            })
+            .unwrap_or_default()
+    }
+
+    /// The map key a decision target's daily counter is filed under.
+    fn decision_allowance_key(&self, target: &DecisionTargetConfig, group: &str) -> (String, ModelId) {
+        let counter_model = match self.decision_quota_scope(target) {
+            QuotaScopeConfig::Account => ModelId::from(switchyard_llm_client::ACCOUNT_SCOPE_MODEL),
+            QuotaScopeConfig::Model => target.id.clone(),
+        };
+        (group.to_owned(), counter_model)
+    }
+
+    /// The shared daily allowance a decision target draws on, when one exists.
+    ///
+    /// Reads the **same** `allowances` map `build_allowances` produced for the LLM path, so a
+    /// decision target that declares a limit on a group/model already counted by an LLM
+    /// target joins that counter instead of creating an unaccounted second ledger.
+    fn decision_target_allowance<'a>(
+        &self,
+        target: &DecisionTargetConfig,
+        allowances: &'a HashMap<(String, ModelId), Arc<DailyRequestAllowance>>,
+    ) -> Option<Arc<DailyRequestAllowance>> {
+        let group = self.decision_allowance_group(target);
+        allowances.get(&self.decision_allowance_key(target, &group)).cloned()
+    }
+
+    /// The shared per-minute budget a decision target draws on, when one is declared.
+    fn decision_target_pacing(
+        &self,
+        target: &DecisionTargetConfig,
+        governor: &Arc<QuotaGovernor>,
+    ) -> Option<Arc<PacedQuota>> {
+        let limits = WindowLimits {
+            requests_per_minute: None,
+            input_tokens_per_minute: target.input_tokens_per_minute,
+        };
+        if limits.is_unlimited() {
+            return None;
+        }
+        let group = self.decision_allowance_group(target);
+        Some(Arc::new(PacedQuota::new(
+            Arc::clone(governor),
+            GovernorKey::new(group, target.id.clone(), "decision"),
+            limits,
+            target
+                .admission_margin_permille
+                .and_then(AdmissionMargin::from_permille)
+                .unwrap_or(AdmissionMargin::NONE),
+        )))
+    }
+
+    /// Build the budget one decision target is admitted against.
+    fn decision_budget(
+        &self,
+        target: &DecisionTargetConfig,
+        allowances: &HashMap<(String, ModelId), Arc<DailyRequestAllowance>>,
+        governor: &Arc<QuotaGovernor>,
+    ) -> DecisionBudget {
+        DecisionBudget {
+            allowance: self.decision_target_allowance(target, allowances),
+            pacing: self.decision_target_pacing(target, governor),
+        }
+    }
+
     /// The configured admission pad, or no pad when the target declares none.
     fn admission_margin(&self, target: &TargetConfig) -> AdmissionMargin {
         target
@@ -1401,91 +1933,41 @@ impl DeploymentConfig {
     fn build_allowances(
         &self,
     ) -> RunnerResult<HashMap<(String, ModelId), Arc<DailyRequestAllowance>>> {
-        let mut allowances: HashMap<(String, ModelId), Arc<DailyRequestAllowance>> =
-            HashMap::new();
-        let mut limits: HashMap<(String, ModelId), (u64, &str)> = HashMap::new();
+        let mut builder = AllowanceBuilder::new(self.quota.as_ref());
         for (target_name, target) in &self.targets {
             let Some(limit) = target.daily_request_limit else {
                 continue;
             };
-            if limit == 0 {
-                return Err(RunnerError::configuration(format!(
-                    "target {target_name} daily_request_limit must be at least 1"
-                )));
-            }
-            let group = self.allowance_group(target);
-            let quota = self.quota.as_ref().ok_or_else(|| {
-                RunnerError::configuration(format!(
-                    "target {target_name} declares daily_request_limit but the deployment \
-                     configures no [quota] state_dir; a daily budget has to be counted to be \
-                     enforced"
-                ))
-            })?;
-            let key = self.allowance_key(target, &group);
-            let (counter_model, path) = match self.quota_scope(target) {
-                QuotaScopeConfig::Account => (
-                    ModelId::from(switchyard_llm_client::ACCOUNT_SCOPE_MODEL),
-                    switchyard_llm_client::account_allowance_path(&quota.state_dir, &group),
-                ),
-                QuotaScopeConfig::Model => (
-                    target.id.clone(),
-                    switchyard_llm_client::allowance_path(
-                        &quota.state_dir,
-                        &group,
-                        target.id.as_str(),
-                    ),
-                ),
-            };
-            debug_assert_eq!(key.1, counter_model);
-            match limits.entry(key.clone()) {
-                std::collections::hash_map::Entry::Occupied(existing) => {
-                    let (first_limit, first_name) = *existing.get();
-                    if first_limit != limit {
-                        return Err(RunnerError::configuration(format!(
-                            "targets {first_name} and {target_name} draw on the same daily \
-                             counter ({}) in quota group {group} but declare different \
-                             daily_request_limit values ({first_limit} and {limit}); one \
-                             counter serves one budget, so state it once",
-                            counter_model.as_str()
-                        )));
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert((limit, target_name.as_str()));
-                    let boundary = match self.quota_reset(target) {
-                        QuotaResetConfig::Pacific => DayBoundary::Pacific,
-                        QuotaResetConfig::Utc => DayBoundary::Utc,
-                    };
-                    allowances.insert(
-                        key,
-                        Arc::new(DailyRequestAllowance::new_on(
-                            group.clone(),
-                            counter_model,
-                            limit,
-                            path,
-                            boundary,
-                        )),
-                    );
-                }
-            }
+            builder.add(
+                target_name,
+                "target",
+                limit,
+                self.allowance_group(target),
+                self.allowance_key(target, &self.allowance_group(target)),
+                self.quota_scope(target),
+                self.quota_reset(target),
+                &target.id,
+            )?;
         }
-        // Fail closed on a declared budget that cannot be attached. A target whose key is
-        // missing would dispatch unmetered while the manifest still advertised a limit.
-        for (target_name, target) in &self.targets {
-            if target.daily_request_limit.is_none() {
+        // Decision targets draw on the same ledger. A judge or typed-Decision target that
+        // declares a limit on a (quota group, counter model) already counted by a generation
+        // target therefore joins that counter rather than acquiring a second, unaccounted one.
+        for (target_name, target) in &self.decision_targets {
+            let Some(limit) = target.daily_request_limit else {
                 continue;
-            }
-            let group = self.allowance_group(target);
-            if !allowances.contains_key(&self.allowance_key(target, &group)) {
-                return Err(RunnerError::configuration(format!(
-                    "target {target_name} declares daily_request_limit but no daily counter \
-                     could be attached to its lookup key in quota group {group}; a declared \
-                     budget that could not be attached would dispatch unmetered, so this \
-                     deployment is refused"
-                )));
-            }
+            };
+            builder.add(
+                target_name,
+                "decision target",
+                limit,
+                self.decision_allowance_group(target),
+                self.decision_allowance_key(target, &self.decision_allowance_group(target)),
+                self.decision_quota_scope(target),
+                self.decision_quota_reset(target),
+                &target.id,
+            )?;
         }
-        Ok(allowances)
+        Ok(builder.finish())
     }
 
     /// The declared spend tier of every target, for the router's economic gate.
@@ -1513,42 +1995,103 @@ impl DeploymentConfig {
         target.cooldown_group.as_deref()
     }
 
+    /// Builds one decision client per configured **decision client**, carrying every target
+    /// that names it.
+    ///
+    /// Keyed by client name, because that is what `resolve_decision_targets` looks up when a
+    /// route binds a judge or typed-Decision target, and what the deployment's own validation
+    /// already checks. One client may serve several targets that route to different provider
+    /// models, so the counters cannot live on the client directly: they live in a
+    /// [`DecisionBudgets`] map the dispatch resolves by the request's model. That keeps the
+    /// resolver's keying intact while giving each target its own ledger.
+    ///
+    /// The allowances and governor passed here are the same ones the LLM path uses, so a
+    /// judge target that shares a (quota group, counter model) with a generation target is
+    /// admitted against that shared counter rather than an unaccounted second ledger.
     fn build_decision_clients(
         &self,
         provider_api_keys: &mut Vec<String>,
+        allowances: &HashMap<(String, ModelId), Arc<DailyRequestAllowance>>,
+        governor: &Arc<QuotaGovernor>,
     ) -> RunnerResult<BTreeMap<String, Arc<dyn RoutedDecisionClient>>> {
-        self.decision_clients
-            .iter()
-            .map(|(name, config)| {
-                validate_value("decision client name", name)?;
-                let DecisionClientConfig {
-                    format,
-                    endpoint,
-                    api_key_env,
-                    timeout_ms,
-                } = config;
-                if *timeout_ms == 0 {
+        // Which declared targets each client serves. Keyed by client name because that is what
+        // `resolve_decision_targets` looks a decision target up by.
+        let mut by_client: BTreeMap<&str, Vec<(&str, &DecisionTargetConfig)>> = BTreeMap::new();
+        for (name, target) in &self.decision_targets {
+            validate_value("decision target name", name)?;
+            by_client
+                .entry(target.decision_client.as_str())
+                .or_default()
+                .push((name.as_str(), target));
+        }
+        let mut built = BTreeMap::new();
+        // Every *configured* client is built, not only the ones a target currently names.
+        // A declared client whose credential is missing has to fail at load even if no route
+        // uses it yet: discovering that on the first judge call would turn a configuration
+        // error into a production incident. It carries no targets, so it enforces no budget.
+        for (client_name, config) in &self.decision_clients {
+            let targets = by_client
+                .get(client_name.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            // Resolve every target's budget first, so a declared limit with no counter behind
+            // it is refused at load rather than discovered as a bill.
+            let mut budgets = Vec::with_capacity(targets.len());
+            // `copied()` because the entries are a pair of shared references; without it each
+            // binding would arrive as a reference-to-a-reference and every field read below
+            // would depend on auto-deref to be correct.
+            for (name, target) in targets.iter().copied() {
+                let budget = self.decision_budget(target, allowances, governor);
+                if target.daily_request_limit.is_some() && budget.allowance.is_none() {
                     return Err(RunnerError::configuration(format!(
-                        "decision client {name} timeout_ms must be at least 1"
+                        "decision target {name} declares daily_request_limit but no daily \
+                         counter could be attached to quota group {}; a declared budget that \
+                         could not be attached would dispatch unmetered, so this deployment is \
+                         refused",
+                        self.decision_allowance_group(target)
                     )));
                 }
-                let api_key = read_api_key(&format!("decision client {name}"), api_key_env)?;
-                let timeout = Duration::from_millis(*timeout_ms);
-                let client = match format {
-                    DecisionFormat::SystemOne => {
-                        SystemOneClient::new(endpoint.0.clone(), api_key.clone(), timeout)
-                            .map(|client| Arc::new(client) as Arc<dyn RoutedDecisionClient>)
-                    }
-                    DecisionFormat::OpenaiDecisions => {
-                        OpenAiDecisionClient::new(endpoint.0.clone(), api_key.clone(), timeout)
-                            .map(|client| Arc::new(client) as Arc<dyn RoutedDecisionClient>)
-                    }
-                }
+                budgets.push((target.id.clone(), budget));
+            }
+            // Two targets on one client that route to the same provider model must share one
+            // ledger: the call path resolves by model, so it cannot tell them apart.
+            let budgets = DecisionBudgets::from_targets(budgets)
                 .map_err(|error| RunnerError::configuration(error.to_string()))?;
-                provider_api_keys.push(api_key);
-                Ok((name.clone(), client))
-            })
-            .collect()
+            let DecisionClientConfig {
+                format,
+                endpoint,
+                api_key_env,
+                timeout_ms,
+                ..
+            } = config;
+            if *timeout_ms == 0 {
+                return Err(RunnerError::configuration(format!(
+                    "decision client {client_name} timeout_ms must be at least 1"
+                )));
+            }
+            let api_key = read_api_key(&format!("decision client {client_name}"), api_key_env)?;
+            let timeout = Duration::from_millis(*timeout_ms);
+            let client = match format {
+                DecisionFormat::SystemOne => SystemOneClient::new(
+                    endpoint.0.clone(),
+                    api_key.clone(),
+                    timeout,
+                    budgets,
+                )
+                .map(|client| Arc::new(client) as Arc<dyn RoutedDecisionClient>),
+                DecisionFormat::OpenaiDecisions => OpenAiDecisionClient::new(
+                    endpoint.0.clone(),
+                    api_key.clone(),
+                    timeout,
+                    budgets,
+                )
+                .map(|client| Arc::new(client) as Arc<dyn RoutedDecisionClient>),
+            }
+            .map_err(|error| RunnerError::configuration(error.to_string()))?;
+            provider_api_keys.push(api_key);
+            built.insert(client_name.to_owned(), client);
+        }
+        Ok(built)
     }
 
     /// Algorithms route on LLM target names, so targets that share a provider model keep
@@ -1894,6 +2437,15 @@ struct DecisionClientConfig {
     endpoint: HttpBaseUrl,
     api_key_env: String,
     timeout_ms: u64,
+    /// The quota group every target on this client joins unless it states its own.
+    #[serde(default)]
+    quota_group: Option<String>,
+    /// The counter scope every target on this client takes unless it states its own.
+    #[serde(default)]
+    quota_scope: Option<QuotaScopeConfig>,
+    /// The day boundary every target on this client takes unless it states its own.
+    #[serde(default)]
+    quota_reset: Option<QuotaResetConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1910,6 +2462,37 @@ struct DecisionTargetConfig {
     labels: BTreeSet<String>,
     id: ModelId,
     decision_client: String,
+    /// Requests this decision target may make per provider day, when the provider caps them.
+    ///
+    /// Declared here for the same reason an LLM target declares it: a routing-time judge call
+    /// is a provider request that spends the same account's allowance, and a budget the
+    /// deployment cannot state is a budget it cannot enforce. Before this field existed a
+    /// decision target could not declare a limit at all, so threading a counter into the
+    /// decision clients would have metered nothing while looking wired.
+    #[serde(default)]
+    daily_request_limit: Option<u64>,
+    /// The quota group (provider project) this target's budgets belong to.
+    ///
+    /// Defaults to the decision client name, then the client's declared group, matching the
+    /// LLM path, because the group is the provider's billing identity rather than a target
+    /// label.
+    #[serde(default)]
+    quota_group: Option<String>,
+    /// Whether this target's daily counter covers the whole credential or one model.
+    #[serde(default)]
+    quota_scope: Option<QuotaScopeConfig>,
+    /// The boundary at which this provider's day rolls over.
+    #[serde(default)]
+    quota_reset: Option<QuotaResetConfig>,
+    /// The per-request input ceiling and minute budget this target draws on, when declared.
+    ///
+    /// A judge call carries a question set rather than a chat transcript, but the provider
+    /// counts its tokens against the same minute window, so the same governor serves both.
+    #[serde(default)]
+    input_tokens_per_minute: Option<u64>,
+    /// How much larger than its pre-dispatch estimate a decision request is assumed to be.
+    #[serde(default)]
+    admission_margin_permille: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]

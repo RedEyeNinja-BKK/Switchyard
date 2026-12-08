@@ -9,7 +9,10 @@ use std::sync::Arc;
 
 use libsy::{Algorithm, LibsyError, RoutingOutcome, RuntimeModels};
 use serde_json::Value;
-use switchyard_llm_client::{AuxiliaryOperation, ClientRouter, RunObserver, TranslatingLlmClient};
+use switchyard_llm_client::{
+    AuxiliaryOperation, ClientRouter, DailyRequestAllowance, RunObserver, TerminalPolicy,
+    TranslatingLlmClient,
+};
 use switchyard_protocol::{
     LlmClientError, ModelId, Request, Response, RoutedLlmClient, WireFormat,
 };
@@ -145,6 +148,34 @@ struct EligibilityExecution {
     lanes: EligibleLanes,
 }
 
+/// A route's declared terminal legs, and the boundary policy governing each one.
+///
+/// The terminal legs are kept out of the ranked candidate set on purpose: they are a last
+/// resort, not a peer. A leg written as a candidate would be ranked with its peers and would
+/// serve whenever the pool was merely busy, which is the escalation the tier exists to prevent.
+///
+/// A tier is a *set* rather than a single target because the members of one tier are peers of
+/// one another: `smart-nt` is the shape this exists for - two provider-neutral free leaves
+/// compete as one pool, and a metered leg is reached only when none of them can answer.
+pub(crate) struct TerminalTiers {
+    /// One lane per declared tier, in escalation order.
+    pub(crate) lanes: Vec<Arc<ExecutionLane>>,
+    /// Which evidence may spend the first tier.
+    pub(crate) policy: TerminalPolicy,
+    /// The policy governing each tier's own boundary, aligned with `lanes`.
+    ///
+    /// An absent or short list is not a silent downgrade: configuration refuses a count that
+    /// does not match, so what is stored is either the full declaration or nothing.
+    pub(crate) policies: Vec<TerminalPolicy>,
+}
+
+impl TerminalTiers {
+    /// The policy that governs the boundary leaving `tier`.
+    fn policy_leaving(&self, tier: usize) -> TerminalPolicy {
+        self.policies.get(tier).copied().unwrap_or(self.policy)
+    }
+}
+
 /// A configured route with optional target eligibility checks.
 #[derive(Clone)]
 pub struct Route {
@@ -154,6 +185,18 @@ pub struct Route {
     caller_auth: Option<CallerAuthKind>,
     capabilities: ModelCapabilities,
     infra: Option<libsy::InfraPolicy>,
+    terminal: Option<Arc<TerminalTiers>>,
+    /// The counters governing this route's targets, by runtime model id.
+    ///
+    /// Read-only on this path: the strict terminal policy asks each counter its own three-state
+    /// question rather than inferring an answer from an attempt's outcome. A model with no
+    /// counter is absent, and absence is unknown, never spent.
+    allowances: Arc<HashMap<ModelId, Arc<DailyRequestAllowance>>>,
+    /// The route's declared allowance domains, as groups of primary model ids.
+    ///
+    /// Empty means one domain over the capable set, which is the strongest statement a
+    /// deployment that never grouped its targets can make.
+    domains: Vec<Vec<ModelId>>,
 }
 
 /// The selected model and untouched response produced by a route execution.
@@ -212,7 +255,44 @@ impl Route {
             caller_auth,
             capabilities,
             infra: None,
+            terminal: None,
+            allowances: Arc::new(HashMap::new()),
+            domains: Vec::new(),
         }
+    }
+
+    /// Attaches a separately authorized terminal tier.
+    ///
+    /// The policy, the declared domains and the scope map all describe the *primary* pool, which
+    /// is the pool the terminal tier is a fallback for. They are resolved at configuration time so
+    /// the execution path only has to supply what the request itself measured.
+    pub(crate) fn with_terminal_tiers(
+        mut self,
+        lanes: Vec<Arc<ExecutionLane>>,
+        policy: TerminalPolicy,
+        policies: Vec<TerminalPolicy>,
+    ) -> Self {
+        self.terminal = Some(Arc::new(TerminalTiers {
+            lanes,
+            policy,
+            policies,
+        }));
+        self
+    }
+
+    /// Attaches the counters and declared allowance domains the terminal policy judges against.
+    ///
+    /// Separate from `with_terminal_tiers` because a route without a terminal leg still has
+    /// counters, and because the domains are a statement about the *primary* pool: they are
+    /// resolved from the route's own group declaration, not from the tier it escalates to.
+    pub(crate) fn with_allowance_evidence(
+        mut self,
+        allowances: Arc<HashMap<ModelId, Arc<DailyRequestAllowance>>>,
+        domains: Vec<Vec<ModelId>>,
+    ) -> Self {
+        self.allowances = allowances;
+        self.domains = domains;
+        self
     }
 
     pub(crate) fn with_eligibility(
@@ -300,25 +380,199 @@ impl Route {
         Ok(())
     }
 
+    /// Whether a primary attempt record authorizes entering the first terminal tier.
+    ///
+    /// This is the actual terminal authorization boundary. It asks the policy about the *primary
+    /// pool* using the evidence the request itself produced or the deployment declared, and
+    /// nothing inferred from tiers:
+    ///
+    /// * the capable set - the primary models this request could be dispatched to at all;
+    /// * dispatchability - every capable target, since the primary walk has already finished, so
+    ///   anything it did not dispatch is explained by the trace rather than by a live block;
+    /// * the attempt record - which targets were tried, how each ended, and what the provider
+    ///   said about its allowance;
+    /// * declared group membership, which is the route's own statement of its allowance domains.
+    ///
+    /// `capable` comes from the lane's own model set, so a request whose category selects
+    /// nothing is never terminal-worthy: an empty capable set is a request-fit fact, and the
+    /// policy refuses it by construction.
+    ///
+    /// A route that declares no groups is one domain over its capable set, which is the
+    /// strongest statement its configuration supports.
+    fn terminal_authorization(
+        &self,
+        tier: &TerminalTiers,
+        lane: &ExecutionLane,
+        trace: &switchyard_llm_client::AttemptTrace,
+        domains: &[Vec<ModelId>],
+    ) -> Option<&'static str> {
+        self.terminal_authorization_under(tier.policy, lane, trace, domains)
+    }
+
+    /// [`Self::terminal_authorization`] under an explicit boundary policy.
+    ///
+    /// The policy is a parameter rather than a field read because the boundary being crossed
+    /// decides it: the entry claim is the route's own, and every later claim is about the tier
+    /// being left. A terminal tier is one domain, so callers judging a tier pass nothing and the
+    /// tier's capable set is judged whole.
+    fn terminal_authorization_under(
+        &self,
+        policy: TerminalPolicy,
+        lane: &ExecutionLane,
+        trace: &switchyard_llm_client::AttemptTrace,
+        domains: &[Vec<ModelId>],
+    ) -> Option<&'static str> {
+        let capable_models = lane.models.models_for(&switchyard_protocol::Category::Any);
+        let capable: Vec<&str> = capable_models.iter().map(ModelId::as_str).collect();
+        // The walk has ended, so every capable target is dispatchable in the sense the policy
+        // asks about: what stopped a target being tried is in the trace, not a live block this
+        // function could re-read. Reporting the full capable set is therefore the honest answer,
+        // and the policy's own coverage rule decides whether the trace explains the gaps.
+        let dispatchable: Vec<&str> = capable.clone();
+        switchyard_llm_client::authorize_terminal(
+            &capable,
+            &dispatchable,
+            trace.attempts(),
+            policy,
+            &domains
+                .iter()
+                .map(|group| group.iter().map(ModelId::as_str).collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            // The credential that serves a target, as far as the deployment states it. The
+            // counter's own quota group is that identity: two targets sharing one counter are
+            // drawing on one provider budget by construction, which is exactly the fact the
+            // coverage rule needs. A target with no counter has no stated credential here, and
+            // answering `None` keeps the policy's fail-closed branch rather than inventing one.
+            |model| {
+                self.allowances
+                    .get(&ModelId::from(model))
+                    .map(|allowance| allowance.group().to_string())
+            },
+            // No primary target is quota-blocked at this point. A block is a live admission
+            // decision owned by the walk, and the walk has already consumed every one of them by
+            // finishing; re-reading a block here would report a state this call cannot observe.
+            |_model| false,
+            // The counter's own three-state answer. `spent_today` returns `Some(true)` only when
+            // the ledger is readable and at zero, `Some(false)` when it has room, and `None` when
+            // it cannot be read. Only the affirmative reading counts: an unreadable ledger also
+            // reports no remainder, so reading the figure alone would turn "this deployment
+            // cannot say" into "the budget is spent" and buy the terminal tier on a broken file.
+            |model| {
+                self.allowances
+                    .get(&ModelId::from(model))
+                    .is_some_and(|allowance| allowance.spent_today() == Some(true))
+            },
+        )
+    }
+
     /// Executes the configured route without consuming or proxying streamed responses.
+    /// Executes the configured route without consuming or proxying streamed responses.
+    ///
+    /// The primary lane is always tried first, exactly as native does. A terminal declaration
+    /// changes only what happens when that walk fails: instead of returning the primary failure
+    /// immediately, the route asks [`Self::terminal_authorization`] whether the pool's own
+    /// evidence proves it could not serve, and only then walks the declared tiers in order.
+    ///
+    /// Three properties are deliberate:
+    ///
+    /// * Native selection, state handling and response delivery are untouched. On the success
+    ///   path this function is the old behaviour plus an unused record.
+    /// * An algorithm is never re-run. Each terminal tier is a separate execution with its own
+    ///   request preparation; nothing replays the primary decision.
+    /// * A partially delivered response is never retried. The primary lane returns `Ok` as soon
+    ///   as an attempt produces a response - including a stream - so a failure reaching this
+    ///   point is pre-commit by construction, the same boundary native's fallback already uses.
+    ///
+    /// A tier that answers with a failure may be followed by the next one, but only on that
+    /// tier's own evidence: whether the next boundary may be crossed is a fact about the legs
+    /// just tried, not a claim carried over from the boundary above.
     pub async fn execute(
         &self,
         request: Request,
         observer: Option<RunObserver>,
     ) -> Result<RunOutput, RunnerError> {
         let lane = self.select_lane(&request)?;
-        let (selected_model, response) = switchyard_llm_client::run(
+        // The caller-owned buffer: it survives the failed walk, which is the only reason the
+        // terminal question can be asked at all.
+        let mut trace = switchyard_llm_client::AttemptTrace::default();
+        let primary = switchyard_llm_client::run_with_trace(
             Arc::clone(&lane.algorithm),
             lane.clients.clone(),
-            request,
+            request.clone(),
             Arc::clone(&lane.models),
-            observer,
+            observer.clone(),
+            &mut trace,
         )
-        .await?;
-        Ok(RunOutput {
-            selected_model,
-            response,
-        })
+        .await;
+        let Some(tiers) = self.terminal.as_deref() else {
+            let (selected_model, response) = primary?;
+            return Ok(RunOutput {
+                selected_model,
+                response,
+            });
+        };
+        let mut last_error = match primary {
+            Ok((selected_model, response)) => {
+                return Ok(RunOutput {
+                    selected_model,
+                    response,
+                });
+            }
+            Err(error) => error,
+        };
+        // The entry claim is the route's own policy over the primary pool.
+        let mut authorization = self.terminal_authorization(tiers, &lane, &trace, &self.domains);
+        for (index, tier) in tiers.lanes.iter().enumerate() {
+            if index > 0 {
+                // Judge the tier just left, on that tier's own attempts. `trace` currently holds
+                // them: the failure path below swaps each tier's record in, so this is the
+                // evidence the previous iteration produced and not a carry-over from the
+                // primary walk. A tier is one domain, so nothing is declared and its capable set
+                // is judged whole.
+                authorization = self.terminal_authorization_under(
+                    tiers.policy_leaving(index - 1),
+                    &tiers.lanes[index - 1],
+                    &trace,
+                    &[],
+                );
+            }
+            let Some(reason) = authorization else {
+                // The pool's unavailability is not provable, so the caller keeps the failure it
+                // actually saw rather than a terminal attempt nothing authorized.
+                return Err(last_error);
+            };
+            tracing::info!(
+                switchyard.terminal.authorization = reason,
+                switchyard.terminal.tier = index + 1,
+                switchyard.terminal.attempts = trace.attempts().len(),
+                "primary pool proven unable to serve; entering terminal tier"
+            );
+            let mut tier_trace = switchyard_llm_client::AttemptTrace::default();
+            let attempt = switchyard_llm_client::run_with_trace(
+                Arc::clone(&tier.algorithm),
+                tier.clients.clone(),
+                request.clone(),
+                Arc::clone(&tier.models),
+                observer.clone(),
+                &mut tier_trace,
+            )
+            .await;
+            match attempt {
+                Ok((selected_model, response)) => {
+                    return Ok(RunOutput {
+                        selected_model,
+                        response,
+                    });
+                }
+                Err(error) => {
+                    last_error = error;
+                    // The tier's own record becomes the evidence for the next boundary. Swap it
+                    // into the trace the loop judges from, so the claim is about THIS tier.
+                    trace = tier_trace;
+                }
+            }
+        }
+        Err(last_error)
     }
 
     /// Completes routing-time calls without serving a post-routing completion.

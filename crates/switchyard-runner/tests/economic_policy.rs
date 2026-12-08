@@ -435,3 +435,278 @@ async fn a_declared_limit_without_a_state_directory_refuses_to_load() {
     );
 }
 
+// ---------------------------------------------------------------------------------------------
+// The terminal tier, loaded from TOML.
+//
+// Everything above is about *transitions inside one candidate walk*. A terminal tier is a
+// different question asked at a different boundary: the primary walk has already finished and
+// failed, and the route may enter a separate pool only when the primary pool's own attempt
+// record proves it could not serve. The unit tests in `libsy_llm_client::economic` prove the
+// decision table reads evidence correctly; these prove `Route::execute` actually consults it,
+// enters the right lane on the right evidence, and — the case that matters most — preserves the
+// primary error when it refuses.
+// ---------------------------------------------------------------------------------------------
+
+/// A route whose primary pool is one metered free target and whose terminal leg is a paid one.
+///
+/// `fallback` and `policy` are injected as literal TOML lines so one fixture can exercise the
+/// flat and tiered declaration forms and each boundary policy without a second builder.
+fn terminal_config(
+    endpoint: &str,
+    state_dir: &std::path::Path,
+    policy: &str,
+    fallback: &str,
+) -> String {
+    format!(
+        r#"
+schema_version = 1
+
+[quota]
+state_dir = "{state_dir}"
+
+[llm_clients.primary]
+format = "openai_chat"
+base_url = "{endpoint}/v1"
+max_retries = 1
+failure_cooldown_ms = 0
+
+[targets.primary_free]
+id = "vendor/primary-model"
+llm_client = "primary"
+spend_tier = "free"
+daily_request_limit = 2
+
+[targets.terminal_paid]
+id = "vendor/terminal-model"
+llm_client = "primary"
+spend_tier = "paid"
+
+[routes.chat]
+id = "chat"
+type = "passthrough"
+target = "primary_free"
+terminal_fallback = {fallback}
+terminal_policy = "{policy}"
+"#
+    )
+}
+
+/// Drain the primary target's daily allowance to zero.
+///
+/// Driven through a **terminal-free** deployment on purpose. Burning the counter through the
+/// fixture under test would cross the terminal boundary during setup: on the second call the
+/// counter reaches zero, and with a terminal declared that call becomes authorized and the
+/// assertion afterwards would be measuring the setup rather than the case.
+///
+/// The loop is bounded by the counter's own answer, not by a hard-coded count, so a change to
+/// the reservation rules cannot silently leave the allowance unspent and turn the positive test
+/// into a tautology.
+async fn spend_primary_allowance(state_dir: &std::path::Path) {
+    // A dead endpoint, deliberately not the `MockServer` the case asserts against. Wiremock
+    // journals unmatched requests too, so burning the counter through the shared server would
+    // put setup traffic into the recorded call order. Reservation happens before the request
+    // leaves, so an unreachable provider still spends the budget.
+    let source = terminal_config("http://127.0.0.1:1", state_dir, "allowance_only", "[]")
+        .lines()
+        .filter(|line| !line.starts_with("terminal_policy"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        // `terminal_fallback = []` is refused at load (it names no target), so drop the whole
+        // declaration: this fixture exists only to spend the counter.
+        .replace("terminal_fallback = []", "");
+    assert!(
+        !source.contains("terminal_"),
+        "the burn fixture must declare no terminal leg"
+    );
+    let runner = Runner::from_toml(&source).expect("burn deployment must load");
+    let route = runner.route("chat").expect("route");
+
+    // No provider is mounted, so every attempt fails at transport after the reservation is
+    // taken. A reservation is never refunded by design, which is what makes this faithful.
+    for _ in 0..8 {
+        let _ = route.execute(request(), None).await;
+        let counters = std::fs::read_dir(state_dir)
+            .expect("counter directory")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file());
+        let mut spent = false;
+        for entry in counters {
+            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if value.get("spent").and_then(Value::as_u64) == Some(2) {
+                spent = true;
+            }
+        }
+        if spent {
+            return;
+        }
+    }
+    panic!("the primary allowance was never spent; the fixture would test nothing");
+}
+
+#[tokio::test]
+async fn a_terminal_tier_serves_once_the_primary_pool_is_proven_exhausted() {
+    // The positive case the whole seam exists for. The primary target's daily counter is spent,
+    // so the free pool is provably unable to serve, and the paid terminal leg may answer.
+    let server = MockServer::start().await;
+    let dir = counter_dir("terminal-serves");
+    spend_primary_allowance(&dir).await;
+
+    let runner = Runner::from_toml(&terminal_config(
+        &server.uri(),
+        &dir,
+        "allowance_only",
+        r#"["terminal_paid"]"#,
+    ))
+    .expect("deployment must load");
+    let route = runner.route("chat").expect("route");
+
+    // Only the terminal model answers. The primary is never even dispatched because its
+    // counter is already at zero at admission time.
+    respond(&server, "vendor/terminal-model", completion("terminal-model", "terminal answer"), 1)
+        .await;
+
+    let output = route
+        .execute(request(), None)
+        .await
+        .expect("a proven-exhausted primary pool must let the terminal tier answer");
+    assert_eq!(output.selected_model, "terminal_paid");
+    assert_eq!(
+        models_called(&server).await,
+        vec!["vendor/terminal-model".to_owned()],
+        "the spent primary must not be dispatched and the terminal must answer exactly once"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_refused_terminal_leg_returns_the_primary_error_not_a_terminal_one() {
+    // The failure that matters most: when the evidence does not authorize the terminal leg, the
+    // caller must see the failure the primary pool actually produced. Returning a terminal error
+    // instead would report a call that was never made, and would hide a genuine primary failure
+    // behind an unrelated one.
+    let server = MockServer::start().await;
+    let dir = counter_dir("terminal-refuses");
+
+    let runner = Runner::from_toml(&terminal_config(
+        &server.uri(),
+        &dir,
+        "allowance_only",
+        r#"["terminal_paid"]"#,
+    ))
+    .expect("deployment must load");
+    let route = runner.route("chat").expect("route");
+
+    // A 503 is availability evidence, never allowance evidence. Under `allowance_only` the
+    // terminal question is refused, so the primary error must surface.
+    respond(&server, "vendor/primary-model", ResponseTemplate::new(503), 1).await;
+    // The terminal model is mounted and must remain uncalled; `expect(0)` makes that a
+    // verified fact rather than an absence.
+    respond(&server, "vendor/terminal-model", completion("terminal-model", "must not serve"), 0)
+        .await;
+
+    match route.execute(request(), None).await {
+        Ok(output) => panic!(
+            "a 503 must not authorize a paid terminal leg; served {:?}",
+            output.response.served_model()
+        ),
+        Err(RunnerError::Algorithm(LibsyError::ClientCall { target, .. })) => {
+            assert_eq!(
+                target.as_str(),
+                "primary_free",
+                "the error must name the primary target that actually failed"
+            );
+        }
+        Err(other) => panic!("expected the primary candidate's own failure: {other}"),
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn an_allowance_only_route_with_no_declared_domains_still_reaches_its_terminal_tier() {
+    // The defect this pins: resolving the primary counters only for *declared* domains builds
+    // an empty map when a route declares none. Every `allowance_spent` answer is then `false`,
+    // the strict policy can never be satisfied, and an `allowance_only` terminal tier loads
+    // without error and silently never fires. The empty-domain form is the default and the one
+    // a deployment that never grouped its targets actually uses, so this is the common case.
+    let server = MockServer::start().await;
+    let dir = counter_dir("terminal-empty-domains");
+    spend_primary_allowance(&dir).await;
+
+    let source = terminal_config(
+        &server.uri(),
+        &dir,
+        "allowance_only",
+        r#"["terminal_paid"]"#,
+    );
+    assert!(
+        !source.contains("domains") && !source.contains("pool_groups"),
+        "the fixture must declare no allowance domains for this case to mean anything"
+    );
+    let runner = Runner::from_toml(&source).expect("deployment must load");
+    let route = runner.route("chat").expect("route");
+
+    respond(&server, "vendor/terminal-model", completion("terminal-model", "served"), 1).await;
+
+    let output = route.execute(request(), None).await.expect(
+        "with no declared domains the capable set is one implicit domain, and a spent member \
+         of it must authorize the terminal tier",
+    );
+    assert_eq!(output.selected_model, "terminal_paid");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_terminal_domain_naming_a_non_candidate_refuses_to_load() {
+    // A declared domain is a claim about the primary pool. Naming a model the route does not
+    // carry would widen the exhaustion claim beyond what the deployment stated, so it is a
+    // load error rather than a silently ignored declaration.
+    let dir = counter_dir("terminal-bad-domain");
+    let toml = terminal_config(
+        "http://127.0.0.1:1",
+        &dir,
+        "allowance_only",
+        r#"["not_a_candidate"]"#,
+    );
+    let Err(error) = Runner::from_toml(&toml) else {
+        panic!("a domain member outside the primary lane must refuse to load");
+    };
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("not_a_candidate"),
+        "the refusal must name the offending member: {rendered}"
+    );
+}
+
+#[tokio::test]
+async fn a_route_without_a_terminal_tier_keeps_single_pool_semantics() {
+    // Absence of the tier must remain native: the primary failure surfaces unchanged and no
+    // second pool is consulted. This is the regression guard for every existing route.
+    let server = MockServer::start().await;
+    let runner = Runner::from_toml(&config(
+        &server.uri(),
+        "spend_tier = \"free\"",
+        "spend_tier = \"paid\"",
+    ))
+    .expect("deployment must load");
+    let route = runner.route("chat").expect("route");
+
+    respond(&server, "vendor/free-model", ResponseTemplate::new(503), 1).await;
+
+    match route.execute(request(), None).await {
+        Ok(output) => panic!(
+            "without a terminal tier a failed pool must not serve; served {:?}",
+            output.response.served_model()
+        ),
+        Err(RunnerError::Algorithm(LibsyError::ClientCall { target, .. })) => {
+            assert_eq!(target.as_str(), "free_first");
+        }
+        Err(other) => panic!("expected the free candidate's failure: {other}"),
+    }
+    server.verify().await;
+}
+

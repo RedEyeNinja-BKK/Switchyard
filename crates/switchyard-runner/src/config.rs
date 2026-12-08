@@ -15,8 +15,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use switchyard_llm_client::{
-    AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES, HttpBackendConfig, ModelConfig,
-    OpenAiDecisionClient, ResponsesReasoningPolicy, SystemOneClient, TranslatingLlmClient,
+    AdmissionMargin, AuxiliaryOperation, Backend, ClientRouter, DEFAULT_MAX_RETRIES,
+    DailyRequestAllowance, DayBoundary, GovernorKey, HttpBackendConfig, ModelConfig,
+    OpenAiDecisionClient, PacedQuota, QuotaGovernor, ResponsesReasoningPolicy, SpendTier,
+    SystemOneClient, TranslatingLlmClient, WindowLimits,
 };
 use switchyard_protocol::{
     LlmClientError, ModelId, RoutedDecisionClient, RoutedLlmClient, WireFormat,
@@ -154,6 +156,24 @@ pub(crate) struct DeploymentConfig {
     #[serde(default)]
     decision_targets: BTreeMap<String, DecisionTargetConfig>,
     routes: BTreeMap<String, RouteConfig>,
+    /// Where per-target daily request allowances keep their counters.
+    ///
+    /// Optional as a whole: a deployment with no `daily_request_limit` has no budget to
+    /// account for. Required as soon as one target declares a limit, because an allowance
+    /// whose counter cannot be written is a cap nobody is enforcing.
+    #[serde(default)]
+    quota: Option<QuotaConfig>,
+}
+
+/// Accounting for per-target daily request allowances.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QuotaConfig {
+    /// Directory holding one counter file per (quota group, model).
+    ///
+    /// Created if it does not exist. Verified writable at load, so a budget that cannot be
+    /// counted is a startup error rather than a silently unenforced cap.
+    pub(crate) state_dir: std::path::PathBuf,
 }
 
 #[derive(Debug)]
@@ -838,7 +858,20 @@ impl DeploymentConfig {
         self.validate_target_approvals()?;
 
         let mut provider_api_keys = Vec::new();
-        let clients = Arc::new(self.build_clients(&mut provider_api_keys)?);
+        // Built once and shared: the dispatch gate reserves against these counters, so one
+        // budget has exactly one source of truth. A deployment that declares a limit but
+        // cannot attach a counter is refused here rather than dispatching unmetered.
+        let allowances = self.build_allowances()?;
+        self.validate_minute_windows(&allowances)?;
+        // One governor for the whole deployment. Its key is (quota group, physical model),
+        // so every alias of one model draws on one minute window - which is what the
+        // provider counts.
+        let governor = Arc::new(QuotaGovernor::new());
+        let clients = Arc::new(self.build_clients(
+            &mut provider_api_keys,
+            &governor,
+            &allowances,
+        )?);
         let decision_clients = Arc::new(self.build_decision_clients(&mut provider_api_keys)?);
         let fallback_base_url = self.fallback_base_url()?;
         let mut routes = Vec::with_capacity(self.routes.len());
@@ -1081,6 +1114,8 @@ impl DeploymentConfig {
     fn build_clients(
         &self,
         provider_api_keys: &mut Vec<String>,
+        governor: &Arc<QuotaGovernor>,
+        allowances: &HashMap<(String, ModelId), Arc<DailyRequestAllowance>>,
     ) -> RunnerResult<BTreeMap<String, Arc<TranslatingLlmClient>>> {
         let mut models_by_client = self
             .llm_clients
@@ -1097,12 +1132,17 @@ impl DeploymentConfig {
                     "llm client {name} responses_reasoning is only valid for openai_responses"
                 )));
             }
+            // A client can serve several targets with different budgets, so this first
+            // construction is a shape check only: it carries no allowance and is discarded
+            // immediately below. The per-target build further down is the one that binds
+            // budgets, and it is the one whose backend serves traffic.
             let backend = build_backend(
                 name,
                 client_config,
                 &BTreeMap::new(),
                 &BTreeSet::new(),
                 None,
+                BackendBudgets::default(),
             )?;
             let (Backend::OpenAiChat(config)
             | Backend::OpenAiResponses(config)
@@ -1148,6 +1188,14 @@ impl DeploymentConfig {
                         &target.extra_body,
                         &target.omit_body_fields,
                         target.reasoning_effort.clone(),
+                        // Resolved from configuration for THIS target: a spent daily
+                        // counter refuses here, before anything reaches the provider.
+                        BackendBudgets {
+                            allowance: self.target_allowance(target_name, allowances).cloned(),
+                            pacing: self.target_pacing(target, governor),
+                            cooldown_group: self.target_cooldown_group(target_name)
+                                .map(ToString::to_string),
+                        },
                     )?,
                     None,
                 )
@@ -1166,6 +1214,303 @@ impl DeploymentConfig {
             clients.insert(name, Arc::new(client));
         }
         Ok(clients)
+    }
+
+    /// The quota group (provider project) a target's budgets belong to.
+    ///
+    /// Target declaration first, then the client's default, then the client name. The
+    /// group is the provider's billing identity, so two clients that bill one project must
+    /// state the same group; keying on the client name would hand that project two budgets.
+    fn allowance_group(&self, target: &TargetConfig) -> String {
+        target
+            .quota_group
+            .clone()
+            .or_else(|| {
+                self.llm_clients
+                    .get(&target.llm_client)
+                    .and_then(|client| client.quota_group.clone())
+            })
+            .unwrap_or_else(|| target.llm_client.clone())
+    }
+
+    /// Whether a target's daily counter covers the whole credential or one model.
+    fn quota_scope(&self, target: &TargetConfig) -> QuotaScopeConfig {
+        target
+            .quota_scope
+            .or_else(|| {
+                self.llm_clients
+                    .get(&target.llm_client)
+                    .and_then(|client| client.quota_scope)
+            })
+            .unwrap_or_default()
+    }
+
+    /// The boundary at which this target's provider day rolls over.
+    fn quota_reset(&self, target: &TargetConfig) -> QuotaResetConfig {
+        target
+            .quota_reset
+            .or_else(|| {
+                self.llm_clients
+                    .get(&target.llm_client)
+                    .and_then(|client| client.quota_reset)
+            })
+            .unwrap_or_default()
+    }
+
+    /// The counter identity for a target: `(group, physical model)`.
+    ///
+    /// An account-scoped counter uses the shared sentinel model so every target in the
+    /// group resolves to one ledger; a model-scoped one uses the target's own id.
+    fn allowance_key(&self, target: &TargetConfig, group: &str) -> (String, ModelId) {
+        let counter_model = match self.quota_scope(target) {
+            QuotaScopeConfig::Account => ModelId::from(switchyard_llm_client::ACCOUNT_SCOPE_MODEL),
+            QuotaScopeConfig::Model => target.id.clone(),
+        };
+        (group.to_owned(), counter_model)
+    }
+
+    /// The daily allowance this target draws on, if any.
+    fn target_allowance<'a>(
+        &self,
+        target_name: &str,
+        allowances: &'a HashMap<(String, ModelId), Arc<DailyRequestAllowance>>,
+    ) -> Option<&'a Arc<DailyRequestAllowance>> {
+        let target = self.targets.get(target_name)?;
+        let group = self.allowance_group(target);
+        allowances.get(&self.allowance_key(target, &group))
+    }
+
+    /// The per-minute pacing budget this target draws on, if any.
+    ///
+    /// Built from a shared governor keyed on the provider's own identity - quota group plus
+    /// physical model - not on the target name or route alias, because that is what the
+    /// provider counts. Three aliases for one model must not each be handed the same minute.
+    fn target_pacing(
+        &self,
+        target: &TargetConfig,
+        governor: &Arc<QuotaGovernor>,
+    ) -> Option<Arc<PacedQuota>> {
+        let limits = WindowLimits {
+            requests_per_minute: target.requests_per_minute,
+            input_tokens_per_minute: target.input_tokens_per_minute,
+        };
+        if limits.is_unlimited() {
+            return None;
+        }
+        let group = self.allowance_group(target);
+        Some(Arc::new(PacedQuota::new(
+            Arc::clone(governor),
+            GovernorKey::new(group, target.id.clone(), "generate"),
+            limits,
+            self.admission_margin(target),
+        )))
+    }
+
+    /// The configured admission pad, or no pad when the target declares none.
+    fn admission_margin(&self, target: &TargetConfig) -> AdmissionMargin {
+        target
+            .admission_margin_permille
+            .and_then(AdmissionMargin::from_permille)
+            .unwrap_or(AdmissionMargin::NONE)
+    }
+
+    /// Reject minute-window declarations that cannot be honoured.
+    ///
+    /// Checked at load rather than at send, because a request larger than a whole minute's
+    /// input budget can never be admitted: discovering that at the dispatch path would spend
+    /// eligibility on a 429 that was predictable.
+    fn validate_minute_windows(
+        &self,
+        allowances: &HashMap<(String, ModelId), Arc<DailyRequestAllowance>>,
+    ) -> RunnerResult<()> {
+        let _ = allowances;
+        let mut windows: HashMap<(String, ModelId), (u64, u64, &str)> = HashMap::new();
+        for (target_name, target) in &self.targets {
+            if target.requests_per_minute.is_none() && target.input_tokens_per_minute.is_none() {
+                continue;
+            }
+            if target.requests_per_minute == Some(0) || target.input_tokens_per_minute == Some(0) {
+                return Err(RunnerError::configuration(format!(
+                    "target {target_name} declares a zero per-minute limit; omit the field to \
+                     leave that axis unlimited"
+                )));
+            }
+            if let Some(percent) = target.admission_margin_permille {
+                if percent < 1_000 {
+                    return Err(RunnerError::configuration(format!(
+                        "target {target_name} admission_margin_permille {percent} is below \
+                         1000; a pad that reserves less than the estimate is an under-count \
+                         by construction"
+                    )));
+                }
+            }
+            if let Some(limit) = target.input_tokens_per_minute {
+                // A declared per-request ceiling above the whole minute's budget can never
+                // be admitted, so the pair is refused rather than silently narrowed.
+                if let Some(ceiling) = target.context_window {
+                    if ceiling > limit {
+                        return Err(RunnerError::configuration(format!(
+                            "target {target_name} context_window {ceiling} exceeds its \
+                             input_tokens_per_minute {limit}; a single request larger than \
+                             the window can never be admitted"
+                        )));
+                    }
+                }
+            }
+            let group = self.allowance_group(target);
+            let key = self.allowance_key(target, &group);
+            let rpm = target.requests_per_minute.unwrap_or(0);
+            let tpm = target.input_tokens_per_minute.unwrap_or(0);
+            match windows.entry(key) {
+                std::collections::hash_map::Entry::Occupied(existing) => {
+                    let (first_rpm, first_tpm, first_name) = *existing.get();
+                    if first_rpm != rpm || first_tpm != tpm {
+                        return Err(RunnerError::configuration(format!(
+                            "targets {first_name} and {target_name} draw on the same minute \
+                             window in quota group {group} but declare different limits \
+                             ({first_rpm}/{first_tpm} and {rpm}/{tpm}); one window serves them \
+                             all, so state it once"
+                        )));
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert((rpm, tpm, target_name.as_str()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The economic tier this target declares, or `Unknown` when it declares none.
+    ///
+    /// `Unknown` is never treated as free. That is the whole reason the declaration is
+    /// three-valued: an omitted tariff must not make a metered target eligible for a
+    /// free-first route.
+    fn spend_tier(&self, target: &TargetConfig) -> SpendTier {
+        target
+            .spend_tier
+            .map_or(SpendTier::Unknown, SpendTierConfig::as_llm_client)
+    }
+
+    /// One daily allowance per (quota group, counter model) that declares a limit.
+    ///
+    /// Two targets that draw on the same counter share one ledger entry, because the
+    /// provider grants one budget. They must also state the same limit: one counter cannot
+    /// serve two different budgets, and silently picking one would let the deployment
+    /// advertise a number it does not enforce.
+    fn build_allowances(
+        &self,
+    ) -> RunnerResult<HashMap<(String, ModelId), Arc<DailyRequestAllowance>>> {
+        let mut allowances: HashMap<(String, ModelId), Arc<DailyRequestAllowance>> =
+            HashMap::new();
+        let mut limits: HashMap<(String, ModelId), (u64, &str)> = HashMap::new();
+        for (target_name, target) in &self.targets {
+            let Some(limit) = target.daily_request_limit else {
+                continue;
+            };
+            if limit == 0 {
+                return Err(RunnerError::configuration(format!(
+                    "target {target_name} daily_request_limit must be at least 1"
+                )));
+            }
+            let group = self.allowance_group(target);
+            let quota = self.quota.as_ref().ok_or_else(|| {
+                RunnerError::configuration(format!(
+                    "target {target_name} declares daily_request_limit but the deployment \
+                     configures no [quota] state_dir; a daily budget has to be counted to be \
+                     enforced"
+                ))
+            })?;
+            let key = self.allowance_key(target, &group);
+            let (counter_model, path) = match self.quota_scope(target) {
+                QuotaScopeConfig::Account => (
+                    ModelId::from(switchyard_llm_client::ACCOUNT_SCOPE_MODEL),
+                    switchyard_llm_client::account_allowance_path(&quota.state_dir, &group),
+                ),
+                QuotaScopeConfig::Model => (
+                    target.id.clone(),
+                    switchyard_llm_client::allowance_path(
+                        &quota.state_dir,
+                        &group,
+                        target.id.as_str(),
+                    ),
+                ),
+            };
+            debug_assert_eq!(key.1, counter_model);
+            match limits.entry(key.clone()) {
+                std::collections::hash_map::Entry::Occupied(existing) => {
+                    let (first_limit, first_name) = *existing.get();
+                    if first_limit != limit {
+                        return Err(RunnerError::configuration(format!(
+                            "targets {first_name} and {target_name} draw on the same daily \
+                             counter ({}) in quota group {group} but declare different \
+                             daily_request_limit values ({first_limit} and {limit}); one \
+                             counter serves one budget, so state it once",
+                            counter_model.as_str()
+                        )));
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert((limit, target_name.as_str()));
+                    let boundary = match self.quota_reset(target) {
+                        QuotaResetConfig::Pacific => DayBoundary::Pacific,
+                        QuotaResetConfig::Utc => DayBoundary::Utc,
+                    };
+                    allowances.insert(
+                        key,
+                        Arc::new(DailyRequestAllowance::new_on(
+                            group.clone(),
+                            counter_model,
+                            limit,
+                            path,
+                            boundary,
+                        )),
+                    );
+                }
+            }
+        }
+        // Fail closed on a declared budget that cannot be attached. A target whose key is
+        // missing would dispatch unmetered while the manifest still advertised a limit.
+        for (target_name, target) in &self.targets {
+            if target.daily_request_limit.is_none() {
+                continue;
+            }
+            let group = self.allowance_group(target);
+            if !allowances.contains_key(&self.allowance_key(target, &group)) {
+                return Err(RunnerError::configuration(format!(
+                    "target {target_name} declares daily_request_limit but no daily counter \
+                     could be attached to its lookup key in quota group {group}; a declared \
+                     budget that could not be attached would dispatch unmetered, so this \
+                     deployment is refused"
+                )));
+            }
+        }
+        Ok(allowances)
+    }
+
+    /// The declared spend tier of every target, for the router's economic gate.
+    ///
+    /// Keyed by the target **name**, not by the provider model. This is the namespace the
+    /// dispatch loop actually uses: `build_route_clients` inserts each client as
+    /// `ModelId::from(target.name)` and `RuntimeModels::selected_model_ids` therefore carries
+    /// target names, while the provider identity lives separately under `provider_models` and
+    /// is consulted only for telemetry. Keying this map on `target.id` reads as the more
+    /// natural choice and is silently wrong: every lookup would miss, every candidate would
+    /// resolve to `SpendTier::Unknown`, and the gate would fail closed on every paid leg —
+    /// turning an economic filter into a total outage of free-to-paid escalation, with no
+    /// error and no log line to say so. Two targets may also share one provider model id, so
+    /// a provider-keyed map would lose whichever came last.
+    fn spend_tiers(&self) -> HashMap<ModelId, SpendTier> {
+        self.targets
+            .iter()
+            .map(|(name, target)| (ModelId::from(name.clone()), self.spend_tier(target)))
+            .collect()
+    }
+
+    /// The cooldown group a target joins, when one is declared.
+    fn target_cooldown_group(&self, target_name: &str) -> Option<&str> {
+        let target = self.targets.get(target_name)?;
+        target.cooldown_group.as_deref()
     }
 
     fn build_decision_clients(
@@ -1314,7 +1659,10 @@ impl DeploymentConfig {
                         .then(|| ModelId::from(target.name))
                 })
                 .collect(),
-        );
+        )
+        // Declared spend tiers, so the router's economic gate can refuse a paid
+        // transition that free capacity never authorized.
+        .with_spend_tiers(self.spend_tiers());
         Ok((router, caller_auth))
     }
 
@@ -1522,6 +1870,15 @@ struct LlmClientConfig {
     /// Deadline in milliseconds for all attempts and the complete response. Unset is unbounded.
     timeout_ms: Option<u64>,
     responses_reasoning: Option<ResponsesReasoningPolicy>,
+    /// Default quota group for targets on this client; a target may override.
+    #[serde(default)]
+    quota_group: Option<String>,
+    /// Default quota scope for targets on this client; a target may override.
+    #[serde(default)]
+    quota_scope: Option<QuotaScopeConfig>,
+    /// Default day boundary for this client's budgets; a target may override.
+    #[serde(default)]
+    quota_reset: Option<QuotaResetConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1571,6 +1928,93 @@ struct TargetConfig {
     system_prompt: Option<String>,
     /// Reasoning effort forced on every request to this target, replacing the caller's value.
     reasoning_effort: Option<String>,
+    /// Requests this target may make per provider day, when the provider caps them.
+    ///
+    /// Stated on the target rather than the client because the cap is per model within one
+    /// project: two targets on one credential routinely have different daily budgets. A
+    /// declared limit must be accompanied by a `[quota]` state directory; a spent allowance
+    /// removes the target from consideration and the route advances.
+    #[serde(default)]
+    daily_request_limit: Option<u64>,
+    /// Requests permitted in any rolling minute, when the provider publishes a window.
+    #[serde(default)]
+    requests_per_minute: Option<u64>,
+    /// Input tokens permitted in any rolling minute, when the provider publishes a window.
+    #[serde(default)]
+    input_tokens_per_minute: Option<u64>,
+    /// How much larger than its pre-dispatch estimate a request is assumed to be, in
+    /// thousandths, when reserved against `input_tokens_per_minute`.
+    #[serde(default)]
+    admission_margin_permille: Option<u32>,
+    /// The deployment's own statement about what a request here costs.
+    ///
+    /// Three states, because two would be a lie: `free` draws on a free allowance,
+    /// `paid` is billed, and absent is unknown - which is never treated as free. A paid
+    /// leg becomes reachable only after free capacity is positively exhausted.
+    #[serde(default)]
+    spend_tier: Option<SpendTierConfig>,
+    /// The quota group (provider project) this target's budgets belong to.
+    ///
+    /// Defaults to the llm client name. Two clients that bill the same project must state
+    /// the same group, because one allowance serves the project rather than the client.
+    #[serde(default)]
+    quota_group: Option<String>,
+    /// Whether this target's daily counter covers the whole credential or one model.
+    #[serde(default)]
+    quota_scope: Option<QuotaScopeConfig>,
+    /// The boundary at which the provider's day rolls over.
+    #[serde(default)]
+    quota_reset: Option<QuotaResetConfig>,
+    /// Targets sharing a cooldown group rest together after a transient failure.
+    ///
+    /// Names a group rather than a target because the usual case is several aliases of one
+    /// physical model: when it rate-limits, every alias should rest, not each discover the
+    /// same 429 in turn.
+    #[serde(default)]
+    cooldown_group: Option<String>,
+}
+
+/// The deployment's cost statement for one target.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum SpendTierConfig {
+    /// Draws on a free allowance.
+    Free,
+    /// Every request is billed.
+    Paid,
+}
+
+impl SpendTierConfig {
+    const fn as_llm_client(self) -> SpendTier {
+        match self {
+            Self::Free => SpendTier::Free,
+            Self::Paid => SpendTier::Paid,
+        }
+    }
+}
+
+/// Whether a daily counter covers the whole credential or one model.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum QuotaScopeConfig {
+    /// One counter for every model on the credential. The default, because it is the
+    /// conservative direction: an account-wide counter refuses sooner, and a provider that
+    /// counts per model is only *over*-protected by it.
+    #[default]
+    Account,
+    /// One counter per model.
+    Model,
+}
+
+/// The boundary at which the provider's day rolls over.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum QuotaResetConfig {
+    /// Midnight in America/Los_Angeles, which is what the Google free tier uses.
+    #[default]
+    Pacific,
+    /// Midnight UTC.
+    Utc,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -1606,6 +2050,7 @@ fn build_backend(
     extra_body: &BTreeMap<String, Value>,
     omit_body_fields: &BTreeSet<String>,
     reasoning_effort: Option<String>,
+    budgets: BackendBudgets,
 ) -> RunnerResult<Backend> {
     if config.max_retries > MAX_CONFIGURED_RETRIES {
         return Err(RunnerError::configuration(format!(
@@ -1638,6 +2083,13 @@ fn build_backend(
         max_retries: config.max_retries,
         failure_cooldown: Duration::from_millis(config.failure_cooldown_ms),
         timeout: config.timeout_ms.map(Duration::from_millis),
+        // The economic budgets, resolved from configuration rather than defaulted. This is
+        // the binding the reviewed driver was missing: without it a target that declares a
+        // daily limit would load, validate, and then dispatch unmetered.
+        allowance: budgets.allowance,
+        pacing: budgets.pacing,
+        cooldown_group: budgets.cooldown_group,
+        ..Default::default()
     };
     let backend = match config.format {
         ClientFormat::OpenAiChat => Backend::OpenAiChat(http),
@@ -1645,6 +2097,18 @@ fn build_backend(
         ClientFormat::AnthropicMessages => Backend::Anthropic(http),
     };
     Ok(backend)
+}
+
+/// The economic budgets one backend is built with.
+///
+/// Owned `Arc`s rather than borrows: the ledger is created once per deployment and shared
+/// by every target that draws on the same counter, so cloning an `Arc` here is a refcount
+/// bump, not a copy of state. That keeps `build_backend` a pure builder with no lifetimes.
+#[derive(Clone, Default)]
+struct BackendBudgets {
+    allowance: Option<std::sync::Arc<DailyRequestAllowance>>,
+    pacing: Option<std::sync::Arc<PacedQuota>>,
+    cooldown_group: Option<String>,
 }
 
 fn read_api_key(client: &str, variable: &str) -> RunnerResult<String> {
@@ -3490,6 +3954,7 @@ target = "azure"
             &target.extra_body,
             &target.omit_body_fields,
             None,
+            BackendBudgets::default(),
         )?;
 
         assert_eq!(
@@ -3529,6 +3994,7 @@ target = "azure"
             &target.extra_body,
             &target.omit_body_fields,
             None,
+            BackendBudgets::default(),
         )?;
 
         assert!(backend.omit_body_fields().contains("max_output_tokens"));
@@ -3546,7 +4012,7 @@ target = "azure"
                 "format = \"openai_chat\"\nbase_url = \"https://example.test/v1\"\n{setting}"
             );
             let config: LlmClientConfig = toml::from_str(&source).expect("valid deadline config");
-            let backend = build_backend("test", &config, &BTreeMap::new(), &BTreeSet::new(), None);
+            let backend = build_backend("test", &config, &BTreeMap::new(), &BTreeSet::new(), None, BackendBudgets::default());
             if expected == Some(0) {
                 assert!(backend.is_err());
             } else {

@@ -20,7 +20,10 @@
 //! answer call from the routing outcome when needed. A host that just wants the answer does not
 //! have to drive the step stream itself.
 
+pub mod allowance;
+pub mod economic;
 pub mod backend;
+pub mod google;
 pub mod client;
 pub mod error;
 pub mod metrics;
@@ -29,12 +32,20 @@ mod observation;
 pub mod observed_translation;
 mod openai_decisions;
 mod payload_capture;
+pub mod provider_reason;
 mod responses_reasoning;
 pub mod run;
 mod system_one;
 
+pub use allowance::{
+    ACCOUNT_SCOPE_MODEL, AdmissionMargin, DailyRequestAllowance, DayBoundary, ExhaustionBasis,
+    GovernorKey, ObservationTicket, PacedQuota, PacingError, PacingScope, PacingTicket,
+    ProviderReading, ProviderState, QuotaGovernor, ReserveError, Throttled, WindowLimits,
+    account_allowance_path, allowance_path, estimate_input_tokens, reported_input_tokens,
+};
 pub use backend::{Backend, DEFAULT_MAX_RETRIES, HttpBackendConfig};
 pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};
+pub use economic::{EconomicVerdict, SpendTier, TargetSpend, classify_client_error};
 pub use error::{LlmClientError, Result};
 pub use observation::{ModelCallObservation, RunObservation, RunObserver};
 pub use openai_decisions::OpenAiDecisionClient;

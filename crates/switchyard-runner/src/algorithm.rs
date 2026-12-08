@@ -398,10 +398,16 @@ pub enum AlgorithmSpec {
         /// Makes the sequence of choices repeatable.
         seed: Option<u64>,
     },
-    /// Sends every request to one target.
+    /// Sends every request to one target, with optional ordered fallbacks.
     Passthrough {
         /// Target that serves the request.
         target: String,
+        /// Further targets tried, in order, when `target` cannot serve.
+        ///
+        /// The first entry of the resolved model list is the selected target; the rest are
+        /// fallbacks the driver advances through on a failure that can clear.
+        #[serde(default)]
+        candidates: Vec<String>,
         /// Separate policy for delegated sub-agent work.
         #[serde(default)]
         subagents: Option<SubagentRouteConfig>,
@@ -1038,9 +1044,13 @@ impl AlgorithmSpec {
             Self::Noop { .. } => Vec::new(),
             Self::Random { targets, .. } => targets.iter().map(String::as_str).collect(),
             Self::Passthrough {
-                target, subagents, ..
+                target,
+                candidates,
+                subagents,
+                ..
             } => {
                 let mut names = vec![target.as_str()];
+                names.extend(candidates.iter().map(String::as_str));
                 if let Some(subagents) = subagents {
                     names.extend(subagents.routing_target_names());
                 }
@@ -1179,8 +1189,12 @@ impl AlgorithmSpec {
             Self::Random { targets, .. } | Self::PrefillRouter { targets, .. } => {
                 category_models([(Category::Any, targets.clone())])
             }
-            Self::Passthrough { target, .. } => {
-                category_models([(Category::Any, vec![target.clone()])])
+            Self::Passthrough {
+                target, candidates, ..
+            } => {
+                let mut ordered = vec![target.clone()];
+                ordered.extend(candidates.iter().cloned());
+                category_models([(Category::Any, ordered)])
             }
             Self::LlmClassifier { config } => {
                 classifier_runtime_model_names(config.validated_classifier_mode(route_name)?)
@@ -2442,6 +2456,7 @@ capable_system_prompt = ""
         };
         let child = AlgorithmSpec::Passthrough {
             target: "private".into(),
+            candidates: Vec::new(),
             subagents: Some(SubagentRouteConfig::LlmClassifier(Box::new(
                 custom_classifier(),
             ))),

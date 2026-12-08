@@ -88,7 +88,43 @@ pub struct HttpBackendConfig {
     /// Deadline for one complete response, including retries, retry delays, and stream reads.
     /// `None` leaves the wait unbounded.
     pub timeout: Option<Duration>,
+    /// The target's daily request allowance, when it declares one.
+    ///
+    /// Charged once per attempt at the single point every attempt passes through,
+    /// before the request leaves the process, and never refunded.
+    pub allowance: Option<std::sync::Arc<crate::allowance::DailyRequestAllowance>>,
+    /// The target's per-minute pacing budget, when it declares one.
+    pub pacing: Option<std::sync::Arc<crate::allowance::PacedQuota>>,
+    /// The cooldown group this backend belongs to, when its targets share one.
+    pub cooldown_group: Option<String>,
+    /// Deadline for one attempt up to its first decoded event; `None` inherits `timeout`.
+    pub attempt_timeout: Option<Duration>,
+    /// Maximum gap between events once a stream has started; `None` inherits `timeout`.
+    pub stream_idle_timeout: Option<Duration>,
 }
+
+impl Default for HttpBackendConfig {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            api_key: None,
+            forward_auth: false,
+            extra_headers: BTreeMap::new(),
+            extra_body: BTreeMap::new(),
+            omit_body_fields: BTreeSet::new(),
+            reasoning_effort: None,
+            max_retries: 0,
+            failure_cooldown: Duration::ZERO,
+            timeout: None,
+            allowance: None,
+            pacing: None,
+            cooldown_group: None,
+            attempt_timeout: None,
+            stream_idle_timeout: None,
+        }
+    }
+}
+
 
 impl fmt::Debug for HttpBackendConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -347,6 +383,31 @@ impl Backend {
         self.config().timeout
     }
 
+    /// The target's daily request allowance, when it declares one.
+    pub fn allowance(&self) -> Option<&crate::allowance::DailyRequestAllowance> {
+        self.config().allowance.as_deref()
+    }
+
+    /// The target's per-minute pacing budget, when it declares one.
+    pub fn pacing(&self) -> Option<&crate::allowance::PacedQuota> {
+        self.config().pacing.as_deref()
+    }
+
+    /// The cooldown group this backend belongs to, when its targets share one.
+    pub fn cooldown_group(&self) -> Option<&str> {
+        self.config().cooldown_group.as_deref()
+    }
+
+    /// Deadline for one attempt up to its first decoded event; `None` inherits `timeout`.
+    pub fn attempt_timeout(&self) -> Option<Duration> {
+        self.config().attempt_timeout
+    }
+
+    /// Maximum gap between events once a stream has started; `None` inherits `timeout`.
+    pub fn stream_idle_timeout(&self) -> Option<Duration> {
+        self.config().stream_idle_timeout
+    }
+
     /// The upstream `/v1/messages/count_tokens` URL, derived from the same base
     /// URL join as [`url`](Self::url).
     pub fn count_tokens_url(&self) -> String {
@@ -458,6 +519,7 @@ mod tests {
             max_retries: 0,
             failure_cooldown: Duration::ZERO,
             timeout: None,
+            ..Default::default()
         }
     }
 

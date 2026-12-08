@@ -437,6 +437,10 @@ impl TranslatingLlmClient {
         target_name: &ModelId,
         streaming: bool,
     ) -> Result<EncodedResponse> {
+        // A target that declares a daily request allowance charges that budget per attempt,
+        // so its retry budget is separate from a paid lane's (see may_retry). Resolved once:
+        // the backend cannot gain or lose an allowance during a call.
+        let quota_limited = backend.allowance().is_some();
         let max_retries = u64::from(backend.max_retries());
         let max_attempts = max_retries
             + 1
@@ -523,8 +527,8 @@ impl TranslatingLlmClient {
                         && body.get("chat_template_kwargs")
                             == Some(&json!({"enable_thinking": false}))
                         && rejects_template_options(&failure.error);
-                    let will_retry =
-                        retry_without_template || (attempt < max_retries && failure.is_retryable());
+                    let will_retry = retry_without_template
+                        || failure.may_retry(attempt, max_retries, quota_limited);
                     span.record("outcome", "error");
                     if let Some(status) = failure.status {
                         span.record("status_code", status.as_u16());
@@ -567,6 +571,126 @@ impl TranslatingLlmClient {
         target_name: &ModelId,
         streaming: bool,
     ) -> std::result::Result<EncodedResponse, AttemptFailure> {
+        // Paced before the daily budget, because the two refusals mean different things and
+        // only one of them is reversible. A minute window has room again shortly, so a
+        // request refused here should not spend a unit of the day's budget; the reservation
+        // is released again below if the daily allowance then refuses, since nothing reached
+        // the provider. Ordering it this way also means a route under minute pressure pays in
+        // the resource that refills rather than the one that does not.
+        let mut pacing = None;
+        if let Some(quota) = backend.pacing() {
+            match quota.reserve(crate::allowance::estimate_input_tokens(body)) {
+                Ok(ticket) => pacing = ticket,
+                Err(crate::allowance::PacingError::Throttled(throttled)) => {
+                    return Err(AttemptFailure {
+                        error: LlmClientError::MinuteAllowanceThrottled {
+                            model: target_name.clone(),
+                            scope: throttled.scope.as_str().to_string(),
+                            retry_after_secs: throttled.retry_after.as_secs().max(1),
+                        },
+                        // No request left this process, so there is no upstream status to
+                        // report and nothing was counted by the provider.
+                        status: None,
+                        retry_after: Some(throttled.retry_after),
+                    });
+                }
+                Err(crate::allowance::PacingError::ExceedsWindow {
+                    needed,
+                    limit,
+                    margin_permille,
+                }) => {
+                    // Its own classification, not a capability defect: this model could read
+                    // the input, the deployment's own minute budget cannot admit it at the
+                    // margin it insists on. A sibling with a wider window may serve the
+                    // request now, so the route advances instead of ending.
+                    return Err(AttemptFailure {
+                        error: LlmClientError::InputExceedsMinuteWindow {
+                            model: target_name.clone(),
+                            needed,
+                            limit,
+                            margin_permille,
+                        },
+                        status: None,
+                        retry_after: None,
+                    });
+                }
+            }
+        }
+        // Spent before the request leaves, at the one point every attempt passes
+        // through. A reservation is never refunded: an attempt that fails below may
+        // still have reached the provider, and refunding it would let a retrying
+        // client exceed the daily cap it is trying to respect.
+        if let Some(allowance) = backend.allowance() {
+            match allowance.try_reserve() {
+                Ok(()) => {}
+                Err(crate::allowance::ReserveError::Exhausted) => {
+                    if let (Some(quota), Some(ticket)) = (backend.pacing(), pacing.as_ref()) {
+                        quota.release(ticket);
+                    }
+                    return Err(AttemptFailure {
+                        error: LlmClientError::DailyRequestAllowanceExhausted {
+                            model: target_name.clone(),
+                            limit: allowance.limit(),
+                            // An account-scoped counter speaks for its whole group; a
+                            // model-scoped one speaks only for this model.
+                            group: allowance
+                                .is_account_scope()
+                                .then(|| allowance.group().to_owned()),
+                        },
+                        status: None,
+                        retry_after: None,
+                    });
+                }
+                Err(crate::allowance::ReserveError::ProviderExhausted { limit }) => {
+                    if let (Some(quota), Some(ticket)) = (backend.pacing(), pacing.as_ref()) {
+                        quota.release(ticket);
+                    }
+                    return Err(AttemptFailure {
+                        error: LlmClientError::ProviderAllowanceExhausted {
+                            model: target_name.clone(),
+                            limit,
+                            // The provider's reading was applied to one counter. When
+                            // that counter is account-scoped the reading is the group's,
+                            // and every member of the group is out.
+                            group: allowance
+                                .is_account_scope()
+                                .then(|| allowance.group().to_owned()),
+                        },
+                        status: None,
+                        retry_after: None,
+                    });
+                }
+                Err(crate::allowance::ReserveError::Unusable(reason)) => {
+                    if let (Some(quota), Some(ticket)) = (backend.pacing(), pacing.as_ref()) {
+                        quota.release(ticket);
+                    }
+                    return Err(AttemptFailure {
+                        error: LlmClientError::DailyRequestAllowanceUnavailable {
+                            model: target_name.clone(),
+                            reason,
+                        },
+                        status: None,
+                        retry_after: None,
+                    });
+                }
+                // A reservation path never orders an observation, so this cannot be
+                // produced here. It is handled as a closed refusal rather than a panic: if
+                // the invariant ever breaks, the request must not be sent unaccounted.
+                Err(crate::allowance::ReserveError::ObservationRejected { reason }) => {
+                    if let (Some(quota), Some(ticket)) = (backend.pacing(), pacing.as_ref()) {
+                        quota.release(ticket);
+                    }
+                    return Err(AttemptFailure {
+                        error: LlmClientError::DailyRequestAllowanceUnavailable {
+                            model: target_name.clone(),
+                            reason: reason.to_string(),
+                        },
+                        status: None,
+                        retry_after: None,
+                    });
+                }
+            }
+        }
         let client = if backend.is_forwarding_auth() {
             &self.forward_auth_client
         } else {
@@ -853,6 +977,34 @@ fn deadline_error(timeout: Duration) -> LlmClientError {
 impl AttemptFailure {
     fn is_retryable(&self) -> bool {
         is_transient_failure(&self.error)
+    }
+
+    /// Whether the retry budget admits another attempt on a quota-limited target.
+    ///
+    /// A target that declares a daily request allowance charges that budget per attempt,
+    /// so its retry budget is separate from a paid lane's: a 429 ends the leg, and any
+    /// other failure gets a single attempt. Retrying against a daily cap cannot succeed
+    /// and spends another unit of the day's budget doing it.
+    fn retry_budget_allows(&self, attempt: u64, quota_limited: bool) -> bool {
+        if !quota_limited {
+            return true;
+        }
+        if self.status.is_some_and(|status| status.as_u16() == 429) {
+            return false;
+        }
+        attempt == 0
+    }
+
+    /// Whether the retry loop may dispatch once more to this same target.
+    ///
+    /// One decision in one place, and it fails closed: the configured budget, whether the
+    /// failure class can clear at all, and - on a target that declares a daily request
+    /// allowance - the narrower budget that allowance implies.
+    fn may_retry(&self, attempt: u64, max_retries: u64, quota_limited: bool) -> bool {
+        if attempt >= max_retries || !self.is_retryable() {
+            return false;
+        }
+        self.retry_budget_allows(attempt, quota_limited)
     }
 }
 
@@ -1528,6 +1680,7 @@ mod tests {
             max_retries: 0,
             failure_cooldown: Duration::ZERO,
             timeout: None,
+            ..Default::default()
         }
     }
 

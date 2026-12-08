@@ -37,6 +37,7 @@ use switchyard_protocol::{
 };
 use switchyard_translation::prepare_request_for_target;
 
+use crate::economic::{EconomicVerdict, SpendTier};
 use crate::observation::{ModelCallObservation, RunObservation, RunObserver};
 use crate::{metrics, observability};
 
@@ -322,7 +323,60 @@ async fn call_first_available<'a>(
     models: &[ModelId],
     observe: &(dyn Fn(ModelCallObservation) + Send + Sync),
 ) -> Result<(&'a Request, Response)> {
+    // The route's spend authority, latched from failure evidence.
+    //
+    // It starts unauthorised on purpose: the first candidate is the one native selected, and
+    // the host gate governs *transitions*, not the opening dispatch. Once a failure states
+    // that a budget is spent, that statement governs every later transition on this route.
+    let mut paid_authorized = false;
+    // The most recent failure, kept so a route that skips every remaining candidate can
+    // answer with the real cause instead of an invented one.
+    let mut last_error: Option<LibsyError> = None;
+
     for (index, target) in models.iter().enumerate() {
+        // The all-eligible-domain rule, applied where it can actually take effect.
+        //
+        // A candidate this route may not afford is *skipped*, not treated as the end of the
+        // route. Refusing here and returning was the defect: in a free-then-paid-then-free
+        // list the unaffordable middle leg ended the route, so the free tail was never tried
+        // and the caller was told nothing could serve the request. Skipping spans every
+        // remaining candidate rather than only the next one, which is what "all domains"
+        // means. `continue` advances the iterator, so no index arithmetic is involved.
+        //
+        // This runs only after a failure: before one there is no evidence to judge with, and
+        // the opening candidate is native's choice.
+        if last_error.is_some()
+            && !crate::economic::permits_dispatch(clients.spend_tier(target), paid_authorized)
+        {
+            // The all-eligible-domain rule, and the reason it is consulted here rather than
+            // after the loop. "Trying a later candidate" is only true if one exists that this
+            // route may dispatch; when every candidate behind this one is also unaffordable,
+            // the route has nothing left to try and the log must say so instead of implying
+            // otherwise. The wording is dispatchability, not exhaustion: tier data says what a
+            // candidate costs and never that a budget is at zero, and the fork's
+            // `Tariff::Metered` is a cost statement for exactly that reason. Exhaustion is only
+            // ever claimed from a provider's own quota statement, and the loop still ends with
+            // the failure it actually observed.
+            let remaining = models[index + 1..]
+                .iter()
+                .map(|candidate| clients.spend_tier(candidate));
+            if crate::economic::all_eligible_spent(remaining, paid_authorized) {
+                tracing::info!(
+                    candidate = %target,
+                    tier = ?clients.spend_tier(target),
+                    "candidate not dispatched: no remaining candidate is dispatchable under the \
+                     current spend authority"
+                );
+            } else {
+                tracing::info!(
+                    candidate = %target,
+                    tier = ?clients.spend_tier(target),
+                    "candidate not dispatched: spend not authorized; trying a later candidate"
+                );
+            }
+            continue;
+        }
+
         let request = candidate_requests
             .get(target)
             .unwrap_or(match fallback_request {
@@ -343,7 +397,6 @@ async fn call_first_available<'a>(
         .await
         {
             Ok(response) => return Ok((request, response)),
-            Err(error) if index + 1 == models.len() => return Err(error),
             Err(error)
                 if clients.rate_limit_fallback_disabled.contains(target)
                     && matches!(&error, LibsyError::ClientCall {
@@ -352,26 +405,66 @@ async fn call_first_available<'a>(
             {
                 return Err(error);
             }
-            Err(error) => match if algorithm == "vgr"
-                && fallback_request.is_some()
-                && matches!(&error, LibsyError::ClientCall { source, .. }
-                    if source.is_attachment_rejection())
-            {
-                Some(RoutingFallbackReason::Unavailable)
-            } else {
-                fallback_reason(&error, fallback_request.is_none())
-            } {
-                Some(reason) => tracing::info!(
-                    from = %target,
-                    to = %models[index + 1],
-                    reason = reason.as_str(),
-                    "model call failed; trying next candidate"
-                ),
-                None => return Err(error),
-            },
+            Err(error) => {
+                // Availability and spend are two questions, and native `fallback_reason`
+                // answers only the first. That still decides whether the failure is routable
+                // at all; the verdict below decides what the failure says about money. A
+                // transient 503 permits a free sibling and never a metered one, which is the
+                // distinction a status-widening rule cannot make.
+                let verdict = crate::economic::classify_client_error(&error);
+                let authorizes = crate::economic::authorizes_paid_leg(verdict);
+                if authorizes {
+                    tracing::info!(
+                        from = %target,
+                        verdict = crate::economic::verdict_code(verdict),
+                        "economic policy authorizes paid spend on later candidates"
+                    );
+                } else {
+                    tracing::debug!(
+                        from = %target,
+                        verdict = crate::economic::verdict_code(verdict),
+                        "economic policy records the failure as non-spending"
+                    );
+                }
+                // Latch: authority is monotonically gained within one route attempt. A later
+                // free candidate cannot revoke it, because the evidence is about the budget,
+                // not about which candidate happened to fail next.
+                paid_authorized |= authorizes;
+
+                let routable = if algorithm == "vgr"
+                    && fallback_request.is_some()
+                    && matches!(&error, LibsyError::ClientCall { source, .. }
+                        if source.is_attachment_rejection())
+                {
+                    Some(RoutingFallbackReason::Unavailable)
+                } else {
+                    fallback_reason(&error, fallback_request.is_none())
+                };
+
+                match routable {
+                    Some(reason) => {
+                        tracing::info!(
+                            from = %target,
+                            reason = reason.as_str(),
+                            "model call failed; trying next candidate"
+                        );
+                        last_error = Some(error);
+                    }
+                    // Not routable at all: native's own answer, and no later candidate could
+                    // succeed either, so the route ends with the failure it actually saw.
+                    None => return Err(error),
+                }
+            }
         }
     }
-    Err(LibsyError::NoTargets)
+
+    // The loop finished without a response. Two honest answers, and they differ: the last
+    // real failure, or - when nothing was ever attempted after an opening skip - the typed
+    // statement that no target was left to try.
+    match last_error {
+        Some(error) => Err(error),
+        None => Err(LibsyError::NoTargets),
+    }
 }
 
 /// The stage of the Switchyard run in which a model call was issued.
@@ -724,6 +817,12 @@ fn conversation_id(fields: &serde_json::Map<String, Value>) -> Option<&str> {
 pub struct ClientRouter {
     inner: Arc<ClientRouting>,
     rate_limit_fallback_disabled: Arc<HashSet<ModelId>>,
+    /// The deployment's declared economic tier for each target.
+    ///
+    /// Absent means [`SpendTier::Unknown`], which is never treated as free. Carried on the
+    /// router for the same reason `rate_limit_fallback_disabled` is: it is per-target
+    /// deployment policy, not a property of the transport.
+    spend_tiers: Arc<HashMap<ModelId, SpendTier>>,
 }
 
 struct ClientRouting {
@@ -811,6 +910,7 @@ impl ClientRouter {
             .is_some_and(|first| clients.any(|client| !Arc::ptr_eq(first, client)));
         Self {
             rate_limit_fallback_disabled: Arc::default(),
+            spend_tiers: Arc::default(),
             inner: Arc::new(ClientRouting {
                 routing: Routing::ByModel(by_model),
                 decision_clients,
@@ -838,6 +938,7 @@ impl ClientRouter {
     ) -> Self {
         Self {
             rate_limit_fallback_disabled: Arc::default(),
+            spend_tiers: Arc::default(),
             inner: Arc::new(ClientRouting {
                 routing: Routing::Single(client),
                 decision_clients,
@@ -857,6 +958,25 @@ impl ClientRouter {
     pub fn without_rate_limit_fallback(mut self, models: HashSet<ModelId>) -> Self {
         self.rate_limit_fallback_disabled = Arc::new(models);
         self
+    }
+
+    /// Declare each target's economic tier, resolved from deployment configuration.
+    ///
+    /// This is the only thing that makes a paid leg reachable. A target that is absent
+    /// from `tiers` is [`SpendTier::Unknown`], and an unknown tier is never dispatched
+    /// without positive authorization to spend - absence of a tariff is not a claim that
+    /// a request is free.
+    ///
+    /// Mirrors [`Self::without_rate_limit_fallback`]: per-target deployment policy carried
+    /// into the router, rather than a second selection engine.
+    pub fn with_spend_tiers(mut self, tiers: HashMap<ModelId, SpendTier>) -> Self {
+        self.spend_tiers = Arc::new(tiers);
+        self
+    }
+
+    /// The declared tier for `target`, or [`SpendTier::Unknown`] when none was declared.
+    fn spend_tier(&self, target: &ModelId) -> SpendTier {
+        self.spend_tiers.get(target).copied().unwrap_or_default()
     }
 
     /// Resolves a target for model telemetry, including calls that fail before a response.
@@ -1831,6 +1951,7 @@ mod tests {
                         max_retries: 0,
                         failure_cooldown: std::time::Duration::ZERO,
                         timeout: None,
+                        ..Default::default()
                     };
                     let backend = if responses {
                         Backend::OpenAiResponses(config)
@@ -1978,6 +2099,7 @@ mod tests {
                     max_retries: 0,
                     failure_cooldown: std::time::Duration::ZERO,
                     timeout: None,
+                    ..Default::default()
                 }),
                 None,
             )])
@@ -2741,6 +2863,7 @@ mod tests {
                     max_retries: 2,
                     failure_cooldown: cooldown,
                     timeout: None,
+                    ..Default::default()
                 })
             };
             TranslatingLlmClient::new(&[
@@ -2814,6 +2937,7 @@ mod tests {
                 max_retries: 0,
                 failure_cooldown: std::time::Duration::ZERO,
                 timeout: None,
+                ..Default::default()
             })
         };
         let client = Arc::new(
@@ -2914,6 +3038,7 @@ mod tests {
                 max_retries: 0,
                 failure_cooldown: std::time::Duration::ZERO,
                 timeout: None,
+                ..Default::default()
             })
         };
         let client = Arc::new(
@@ -3262,4 +3387,28 @@ mod tests {
         );
         Ok(())
     }
+}
+
+/// The `error_type` values this classification acts on.
+///
+/// Kept closed on purpose: an unrecognized type must fall back to the status-derived
+/// class rather than being guessed into a permanent failure.
+const KNOWN_ERROR_TYPES: &[&str] = &[
+    "authentication",
+    "permission_denied",
+    "payment_required",
+    "context_length_exceeded",
+    "content_policy_violation",
+];
+
+/// Reads a provider's canonical `error_type` out of a failure body.
+pub(crate) fn canonical_error_type(body: &str) -> Option<&'static str> {
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let candidate = value["error_type"]
+        .as_str()
+        .or_else(|| value["error"]["error_type"].as_str())?;
+    KNOWN_ERROR_TYPES
+        .iter()
+        .copied()
+        .find(|known| *known == candidate)
 }

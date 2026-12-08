@@ -25,6 +25,7 @@ pub mod economic;
 pub mod backend;
 pub mod google;
 pub mod client;
+pub mod decision_budget;
 pub mod error;
 pub mod metrics;
 mod observability;
@@ -45,13 +46,20 @@ pub use allowance::{
 };
 pub use backend::{Backend, DEFAULT_MAX_RETRIES, HttpBackendConfig};
 pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};
-pub use economic::{EconomicVerdict, SpendTier, TargetSpend, classify_client_error};
+pub use economic::{
+    AttemptEvidence, AttemptOutcome, EconomicVerdict, SpendTier, TargetSpend, TerminalPolicy,
+    all_eligible_spent, authorize_terminal, classify_client_error, declared_domains_exhausted,
+    evidence_authorizes_paid_leg, opening_dispatch_allowed, permits_dispatch,
+};
 pub use error::{LlmClientError, Result};
 pub use observation::{ModelCallObservation, RunObservation, RunObserver};
+pub use decision_budget::{
+    DecisionBudget, DecisionBudgets, DecisionDispatch, RawDecisionResponse, upstream_refusal,
+};
 pub use openai_decisions::OpenAiDecisionClient;
 pub use payload_capture::with_payload_capture;
 pub use responses_reasoning::ResponsesReasoningPolicy;
-pub use run::{ClientRouter, decide, run};
+pub use run::{AttemptTrace, ClientRouter, decide, run, run_with_trace};
 pub use switchyard_translation::RawEventStream;
 pub use system_one::SystemOneClient;
 

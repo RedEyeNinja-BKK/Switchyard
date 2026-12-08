@@ -20,6 +20,7 @@ async fn scores_stay_within_each_requested_rubric() -> Result<(), Box<dyn std::e
         server.uri().parse()?,
         "test-key".into(),
         Duration::from_secs(2),
+        switchyard_llm_client::DecisionBudgets::none(),
     )?;
     for (level_count, score, valid) in [
         (3, 0.0, true),

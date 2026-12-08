@@ -17,19 +17,28 @@ use switchyard_protocol::{
 };
 
 use crate::client::convert_reqwest_error;
-use crate::{LlmClientError, Result, metrics};
+use crate::decision_budget::{DecisionBudgets, DecisionDispatch, upstream_refusal};
+use crate::{LlmClientError, Result};
 
 /// Serves decision requests through a System One endpoint, such as TypeSafe's Jev API.
 pub struct SystemOneClient {
     client: reqwest::Client,
     endpoint: Url,
     api_key: String,
+    /// The budgets every target on this client is admitted against, keyed by provider model,
+    /// resolved once at load from the same counters the LLM path draws on.
+    budgets: DecisionBudgets,
 }
 
 impl SystemOneClient {
     /// `endpoint` is the full URL, including `/v1/systemone`. Each call makes one
     /// attempt; `timeout` covers sending the request and reading the response body.
-    pub fn new(endpoint: Url, api_key: String, timeout: Duration) -> Result<Self> {
+    pub fn new(
+        endpoint: Url,
+        api_key: String,
+        timeout: Duration,
+        budgets: DecisionBudgets,
+    ) -> Result<Self> {
         if HeaderValue::try_from(format!("Bearer {api_key}")).is_err() {
             return Err(LlmClientError::Configuration {
                 message: "System One API key cannot be encoded as an HTTP header".into(),
@@ -44,6 +53,7 @@ impl SystemOneClient {
             client,
             endpoint,
             api_key,
+            budgets,
         })
     }
 }
@@ -51,36 +61,29 @@ impl SystemOneClient {
 #[async_trait]
 impl RoutedDecisionClient for SystemOneClient {
     async fn call(&self, request: DecisionRequest) -> Result<DecisionResponse> {
-        let builder = self
-            .client
-            .post(self.endpoint.clone())
-            .bearer_auth(&self.api_key)
-            .json(&encode(&request)?);
-        let mut response = async {
-            let request = builder.build()?;
-            if let Some(body) = request.body().and_then(reqwest::Body::as_bytes) {
-                crate::payload_capture::record("request", || String::from_utf8_lossy(body));
-            }
-            self.client.execute(request).await
+        // Admission happens inside the shared dispatch, so a decision call is counted against
+        // the deployment's own budgets before anything leaves the process.
+        let payload = encode(&request)?;
+        // The request's own model selects the target's budget: one client may be configured
+        // for several targets, and the counter belongs to the target, not the endpoint.
+        let target = request
+            .model
+            .clone()
+            .ok_or_else(|| LlmClientError::InvalidRequest {
+                message: "a decision request requires a selected model".into(),
+            })?;
+        let response = DecisionDispatch {
+            client: &self.client,
+            endpoint: &self.endpoint,
+            api_key: &self.api_key,
+            budgets: &self.budgets,
         }
-        .await
-        .inspect_err(|_| metrics::record_upstream_attempt(None))
-        .map_err(convert_reqwest_error)?;
-        let status = response.status();
-        let headers = std::mem::take(response.headers_mut());
-        let body = response
-            .bytes()
-            .await
-            .inspect_err(|_| metrics::record_upstream_attempt(None))
-            .map_err(convert_reqwest_error)?;
-        metrics::record_upstream_attempt(Some(status.as_u16()));
-        if !status.is_success() {
-            return Err(LlmClientError::UpstreamHttp {
-                status,
-                body: String::from_utf8_lossy(&body).replace(&self.api_key, "[REDACTED]"),
-                headers: Box::new(headers),
-            });
+        .post(&payload, &target)
+        .await?;
+        if !response.is_success() {
+            return Err(upstream_refusal(response, &self.api_key));
         }
+        let body = response.body;
         crate::payload_capture::record("response", || String::from_utf8_lossy(&body));
         tracing::trace!(body = %String::from_utf8_lossy(&body), "System One decision response");
         let response: WireResponse =

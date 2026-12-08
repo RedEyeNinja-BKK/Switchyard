@@ -61,6 +61,27 @@ pub async fn run(
     models: Arc<RuntimeModels>,
     observer: Option<RunObserver>,
 ) -> Result<(ModelId, Response)> {
+    let mut trace = AttemptTrace::default();
+    run_with_trace(algorithm, clients, request, models, observer, &mut trace).await
+}
+
+/// [`run`], also filling the pool's attempt record.
+///
+/// The record is written **through** the call rather than returned by it, because the evidence is
+/// most valuable exactly when the run fails: a route that wants to decide whether to enter a
+/// terminal tier asks the question after the primary walk has already returned an error, and a
+/// returned trace would be lost with that error. A caller-owned buffer survives both outcomes.
+///
+/// On success the record describes the attempts the walk made before one succeeded. On failure it
+/// describes every attempt that failed, which is the pool's case for being exhausted.
+pub async fn run_with_trace(
+    algorithm: Arc<dyn Algorithm>,
+    clients: ClientRouter,
+    request: Request,
+    models: Arc<RuntimeModels>,
+    observer: Option<RunObserver>,
+    trace: &mut AttemptTrace,
+) -> Result<(ModelId, Response)> {
     let algorithm_name = algorithm.name().to_string();
     let run_started = Instant::now();
     let routing_clients = clients.clone();
@@ -93,6 +114,9 @@ pub async fn run(
     {
         observer(RunObservation::Outcome(metadata));
     }
+    // A routing-level answer short-circuits the candidate walk, so the caller's record stays
+    // empty in exactly that case: nothing was dispatched against the pool, and an empty record is
+    // the honest description of it.
     let result = if let Some(response) = outcome.response {
         let result = clients.remember_state_owner(&outcome.request, response);
         let served_model = result
@@ -116,6 +140,7 @@ pub async fn run(
             &outcome.candidate_requests,
             &outcome.selected_model_ids,
             &observe,
+            trace,
         )
         .await
         .and_then(|(request, response)| clients.remember_state_owner(request, response))
@@ -313,6 +338,38 @@ async fn serve(
     .await
 }
 
+/// Every attempt one `run` made against the primary candidate list, in dispatch order.
+///
+/// The terminal policy is a judgement about a *pool*, so it needs the pool's record rather than
+/// the router's final error: which targets were tried, how each one ended, and what the provider
+/// said about its allowance. `run` therefore returns this beside the answer, and the caller that
+/// owns the terminal tier hands it to [`crate::economic::authorize_terminal`].
+///
+/// Deliberately an owned record. The router's own failures move into `LibsyError` values that
+/// cannot be cloned, so a borrowed view would force the trace to be built inside the loop at a
+/// point where the failure value is still needed for the return path.
+#[derive(Clone, Debug, Default)]
+pub struct AttemptTrace {
+    attempts: Vec<crate::economic::AttemptEvidence>,
+}
+
+impl AttemptTrace {
+    /// Records one finished attempt.
+    pub fn record(&mut self, evidence: crate::economic::AttemptEvidence) {
+        self.attempts.push(evidence);
+    }
+
+    /// The attempts in dispatch order.
+    pub fn attempts(&self) -> &[crate::economic::AttemptEvidence] {
+        &self.attempts
+    }
+
+    /// Whether any attempt was made at all.
+    pub fn is_empty(&self) -> bool {
+        self.attempts.is_empty()
+    }
+}
+
 /// Try candidates in order until one succeeds or a failure stops fallback.
 async fn call_first_available<'a>(
     clients: &ClientRouter,
@@ -322,6 +379,7 @@ async fn call_first_available<'a>(
     candidate_requests: &'a HashMap<ModelId, Request>,
     models: &[ModelId],
     observe: &(dyn Fn(ModelCallObservation) + Send + Sync),
+    trace: &mut AttemptTrace,
 ) -> Result<(&'a Request, Response)> {
     // The route's spend authority, latched from failure evidence.
     //
@@ -334,8 +392,6 @@ async fn call_first_available<'a>(
     let mut last_error: Option<LibsyError> = None;
 
     for (index, target) in models.iter().enumerate() {
-        // The all-eligible-domain rule, applied where it can actually take effect.
-        //
         // A candidate this route may not afford is *skipped*, not treated as the end of the
         // route. Refusing here and returning was the defect: in a free-then-paid-then-free
         // list the unaffordable middle leg ended the route, so the free tail was never tried
@@ -343,10 +399,20 @@ async fn call_first_available<'a>(
         // remaining candidate rather than only the next one, which is what "all domains"
         // means. `continue` advances the iterator, so no index arithmetic is involved.
         //
-        // This runs only after a failure: before one there is no evidence to judge with, and
-        // the opening candidate is native's choice.
-        if last_error.is_some()
-            && !crate::economic::permits_dispatch(clients.spend_tier(target), paid_authorized)
+        // Two different questions, both answered before the dispatch rather than after it.
+        //
+        // The opening dispatch is native's choice of candidate, but "native chose it" is not
+        // authority to bill for it. A route that declares a free leg anywhere behind a paid
+        // opening candidate must try the cheaper one first: otherwise the first request of an
+        // ordinary free-first declaration spends money on the leg the deployment itself
+        // marked as costing more. Once a failure has been observed the ordinary gate below
+        // governs, because by then the cost question has evidence behind it.
+        let tier = clients.spend_tier(target);
+        let cheaper_behind = models[index + 1..]
+            .iter()
+            .any(|later| clients.spend_tier(later) == crate::economic::SpendTier::Free);
+        if !crate::economic::opening_dispatch_allowed(tier, cheaper_behind)
+            || (last_error.is_some() && !crate::economic::permits_dispatch(tier, paid_authorized))
         {
             // The all-eligible-domain rule, and the reason it is consulted here rather than
             // after the loop. "Trying a later candidate" is only true if one exists that this
@@ -355,22 +421,47 @@ async fn call_first_available<'a>(
             // otherwise. The wording is dispatchability, not exhaustion: tier data says what a
             // candidate costs and never that a budget is at zero, and the fork's
             // `Tariff::Metered` is a cost statement for exactly that reason. Exhaustion is only
-            // ever claimed from a provider's own quota statement, and the loop still ends with
-            // the failure it actually observed.
-            let remaining = models[index + 1..]
+            // ever claimed from a provider's own quota statement.
+            //
+            // Three distinct reasons are logged as distinct claims. An opening skip is about
+            // the route's own declaration order and never claims a budget is spent; the other
+            // two are about the authority the observed failure did or did not establish.
+            let remaining: Vec<_> = models[index + 1..]
                 .iter()
-                .map(|candidate| clients.spend_tier(candidate));
-            if crate::economic::all_eligible_spent(remaining, paid_authorized) {
+                .map(|candidate| clients.spend_tier(candidate))
+                .collect();
+            if last_error.is_none() {
                 tracing::info!(
                     candidate = %target,
-                    tier = ?clients.spend_tier(target),
-                    "candidate not dispatched: no remaining candidate is dispatchable under the \
-                     current spend authority"
+                    tier = ?tier,
+                    "candidate not dispatched first: the route declares a free candidate behind \
+                     this one, so the cheaper leg is tried before any spend"
                 );
+            } else if crate::economic::all_eligible_spent(
+                std::iter::once(&tier).chain(remaining.iter()),
+                paid_authorized,
+            ) {
+                // Nothing left to try at all: the route has observed a failure and every
+                // candidate behind this one is undispatchable under the current authority.
+                // Ending here answers with the failure the route actually saw rather than
+                // returning `NoTargets`, which would claim nothing was ever attempted. This
+                // is the difference between the helper being consulted and it being used: an
+                // earlier revision logged this condition and then kept walking to the same
+                // dead end.
+                tracing::info!(
+                    candidate = %target,
+                    tier = ?tier,
+                    "route ends: no remaining candidate is dispatchable under the current spend \
+                     authority"
+                );
+                // Moved, not cloned: `LibsyError` is not `Clone`, and this branch returns,
+                // so nothing reads `last_error` afterwards. Non-empty by construction --
+                // this arm is reached only when the guard above found a failure.
+                return Err(last_error.take().expect("a failed candidate precedes this arm"));
             } else {
                 tracing::info!(
                     candidate = %target,
-                    tier = ?clients.spend_tier(target),
+                    tier = ?tier,
                     "candidate not dispatched: spend not authorized; trying a later candidate"
                 );
             }
@@ -403,6 +494,9 @@ async fn call_first_available<'a>(
                         source: LlmClientError::UpstreamHttp { status, .. }, ..
                     } if *status == StatusCode::TOO_MANY_REQUESTS) =>
             {
+                trace.record(crate::economic::AttemptEvidence::from_router_error(
+                    target, &error,
+                ));
                 return Err(error);
             }
             Err(error) => {
@@ -412,7 +506,13 @@ async fn call_first_available<'a>(
                 // transient 503 permits a free sibling and never a metered one, which is the
                 // distinction a status-widening rule cannot make.
                 let verdict = crate::economic::classify_client_error(&error);
-                let authorizes = crate::economic::authorizes_paid_leg(verdict);
+                // What this failure says about the route's *free headroom*, which is the only
+                // thing a paid leg may be spent on. Deliberately not
+                // `authorizes_paid_leg(verdict)` alone: that answers what the verdict says
+                // about money, and it would grant the whole route authority from a single
+                // paid leg's exhaustion, or from a 402 about the account's balance that a
+                // further call on the same account cannot fix.
+                let authorizes = crate::economic::evidence_authorizes_paid_leg(verdict, tier);
                 if authorizes {
                     tracing::info!(
                         from = %target,
@@ -430,6 +530,14 @@ async fn call_first_available<'a>(
                 // free candidate cannot revoke it, because the evidence is about the budget,
                 // not about which candidate happened to fail next.
                 paid_authorized |= authorizes;
+
+                // The pool's record, not this step's verdict. `authorize_terminal` judges the
+                // whole declared pool, so every dispatched attempt is kept with the provider's
+                // own scope statement. Recorded here rather than at the end because the failure
+                // value is moved into `last_error` below and cannot be re-examined afterwards.
+                trace.record(crate::economic::AttemptEvidence::from_router_error(
+                    target, &error,
+                ));
 
                 let routable = if algorithm == "vgr"
                     && fallback_request.is_some()
@@ -1466,12 +1574,14 @@ mod tests {
             format!("{}/v1/systemone", server.uri()).parse()?,
             "test-key".into(),
             Duration::from_secs(2),
+            crate::DecisionBudgets::none(),
         )?);
         assert!(matches!(
             crate::SystemOneClient::new(
                 format!("{}/v1/systemone", server.uri()).parse()?,
                 "invalid\nkey".into(),
                 Duration::from_secs(2),
+                crate::DecisionBudgets::none(),
             ),
             Err(LlmClientError::Configuration { .. })
         ));

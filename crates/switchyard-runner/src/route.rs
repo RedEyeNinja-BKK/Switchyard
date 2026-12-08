@@ -192,10 +192,18 @@ pub struct Route {
     /// question rather than inferring an answer from an attempt's outcome. A model with no
     /// counter is absent, and absence is unknown, never spent.
     allowances: Arc<HashMap<ModelId, Arc<DailyRequestAllowance>>>,
-    /// The route's declared allowance domains, as groups of primary model ids.
+    /// The route's allowance domains, as groups of primary model ids.
     ///
     /// Empty means one domain over the capable set, which is the strongest statement a
     /// deployment that never grouped its targets can make.
+    ///
+    /// Configuration always supplies exactly one domain spanning the whole primary model set,
+    /// and that costs the rule nothing: the strict predicate requires *every* member of *every*
+    /// domain to be spent, so a partition of a set and the set itself give the same answer.
+    /// The plural shape is kept because it is the vocabulary the rule is written in and because
+    /// a grouping declaration should not have to change the policy to be honoured. No config
+    /// path produces more than one domain today; this note is the record of that rather than a
+    /// claim to the contrary.
     domains: Vec<Vec<ModelId>>,
 }
 

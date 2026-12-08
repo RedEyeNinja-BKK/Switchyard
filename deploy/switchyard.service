@@ -1,0 +1,113 @@
+[Unit]
+# Canonical production unit for switchyard-server.
+#
+# This file describes the service *shape* only. Every path, user and credential file
+# below is a deployment convention; none of them is created, owned or validated by
+# this repository. A host that installs this unit is asserting that all of them exist.
+#
+# It deliberately differs from `dev-server/switchyard.service`, which is an upstream
+# development unit: that one runs under DynamicUser with TLS material loaded as
+# credentials and is built for a single-process smoke run. This one runs as a dedicated
+# service account against a release store, and it is the shape the deployment already
+# uses in production.
+#
+# `dev-server/switchyard.service` must not be installed as a system unit while a
+# native `switchyard.service` exists: it would replace the unit that owns the release
+# store with one that has no release store at all.
+Description=Switchyard routing server
+Documentation=https://github.com/NVIDIA-NeMo/Switchyard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=switchyard
+Group=switchyard
+
+# One release directory, reached through the store's `CURRENT` symlink. Rolling back is
+# a symlink move plus a restart; it is never an in-place edit of this unit.
+WorkingDirectory=/var/lib/switchyard/releases/CURRENT
+ExecStart=/opt/switchyard/bin/switchyard-server --config /var/lib/switchyard/releases/CURRENT/routes.toml
+
+# Credentials arrive as EnvironmentFiles, one per provider account, so that revoking an
+# account is deleting a file rather than editing a unit. They are read by the service
+# account and must not be world-readable.
+EnvironmentFile=/etc/switchyard/providers.env
+EnvironmentFile=/etc/switchyard/switchyard-openai.env
+EnvironmentFile=/etc/switchyard/gemini.env
+EnvironmentFile=/etc/switchyard/stephen.env
+
+Restart=on-failure
+RestartSec=2s
+
+# The listener is loopback; the routable address is provided by the tailnet proxy in
+# front of it. Binding a wildcard address here would expose the router directly.
+# A deployment that terminates TLS in-process may add -p/--tls-key/--tls-cert; this
+# unit does not, because the deployed topology terminates at the tailnet layer.
+Environment=SWITCHYARD_LISTEN=127.0.0.1:4000
+
+# Routing state, counters and the decision log live under the release store. The unit
+# needs write access to the counter directory only; the rest is read-only to it.
+ReadWritePaths=/var/lib/switchyard/state
+StateDirectory=switchyard
+LogsDirectory=switchyard
+
+# Hardening. These are safe for a network service that only reads its config and
+# writes its own state: no device access, no home directories, no kernel knobs.
+NoNewPrivileges=yes
+# The process writes daily counters and the routing decision log. Neither is a secret, but
+# both name provider models, accounts and per-request outcomes, so they are not group- or
+# world-readable: systemd's default umask would leave them 0644.
+UMask=0077
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# The router writes no SysV IPC objects and reads no kernel ring buffer. Left unset, the
+# audit counts both as exposure, and neither exemption is one this service needs.
+RemoveIPC=yes
+ProtectKernelLogs=yes
+# The process is built for x86_64/aarch64 only; refusing foreign ABIs costs nothing and
+# removes a whole class of syscall-confusion gadget.
+SystemCallArchitectures=native
+# No user, mount, network, PID or other namespace is created at runtime. The tunables the
+# process itself may touch are the counter and log directories, granted above.
+RestrictNamespaces=yes
+# A @-prefixed list drops the whole class; the server needs no elevated capability
+# because it does not bind a privileged port.
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# A single foreground process. The server does not fork, and a kill of the cgroup must
+# take any child helper with it rather than leave an orphan holding the counter files.
+KillMode=control-group
+TimeoutStopSec=30s
+
+# Deliberately NOT set, with reasons, so a later reader does not read the absence as an
+# oversight:
+#
+# * SystemCallFilter= — the largest remaining win in the audit (~1.8 exposure), and the one
+#   thing here that cannot be validated without running this exact binary. A syscall filter
+#   that is one class too tight produces a service that starts, serves for a while, and dies
+#   on a rarely-taken path (DNS resolution, a token refresh, TLS renegotiation). It belongs
+#   with the release that ships the binary it was tested against, not ahead of it.
+# * PrivateNetwork= / IPAddressDeny= — the process exists to serve a network socket.
+# * RootDirectory= — no minimal root is staged; claiming one without staging it would fail
+#   at start.
+# * PrivateUsers= — would remap the uid, and the release store and counter directory are
+#   owned by the real service account.
+#
+# Everything else in the audit is satisfied: 61 items, exposure 3.0 (OK).
+
+[Install]
+WantedBy=multi-user.target

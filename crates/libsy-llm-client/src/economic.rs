@@ -776,28 +776,26 @@ where
 /// is a claim about the primary pool; a wrong claim either strands a request the pool could
 /// not serve or spends a paid leg it did not need to.
 ///
-/// # Why this has no production caller in this tree
+/// # Where it is called
 ///
-/// In the fork this function has exactly one non-test call site, and it does not sit in the
-/// candidate walk: `route.rs`'s `terminal_authorization_under` calls it to decide whether the
-/// route may enter its separate *terminal* model set (`terminal: Vec<Arc<RuntimeModels>>`,
-/// configured by `with_terminal_fallback`). That set is a distinct tier tried once the whole
-/// primary pool is provably unable to serve, which is why the question asked here is about the
-/// pool and not about the next candidate.
+/// It has exactly one non-test call site, and it is not in the candidate walk: the runner's
+/// `terminal_authorization_under` calls it to decide whether the route may
+/// enter a *terminal* tier — a model set the route owns, configured by
+/// `RouteConfig::terminal_fallback`. That set is tried once the primary pool is provably
+/// unable to serve, which is why the question asked here is about the pool and not about the
+/// next candidate.
 ///
-/// This tree has no terminal set. `ClientRouter` carries only `spend_tiers` and
-/// `rate_limit_fallback_disabled`, and `call_first_available` walks one flat candidate list
-/// where a transition is decided per step against `permits_dispatch`. Grafting this call into
-/// that walk would ask "is the whole pool unable to serve?" at a point where the honest
-/// question is "may this step be dispatched?", and the two answers differ: the walk's own gate
-/// is deliberately narrower, since it must not end the route while a dispatchable sibling
-/// remains. Calling this there would either end routes early or authorize spend the walk had
-/// not evidenced.
+/// The distinction matters and is the reason this is not folded into the walk.
+/// `call_first_available` walks one flat candidate list and decides each transition per step
+/// against [`permits_dispatch`]; asking "is the whole pool unable to serve?" at that point
+/// would either end routes early or authorize spend the walk had not evidenced. The walk keeps
+/// its own narrower gate ([`evidence_authorizes_paid_leg`] and [`opening_dispatch_allowed`],
+/// the two questions step evidence can actually answer), and this table answers the tier
+/// question at the tier boundary.
 ///
-/// It is therefore kept as a pure, fully-tested decision table for the terminal-tier seam, and
-/// the walk keeps its own gate until that seam exists. `run.rs` still calls
-/// [`evidence_authorizes_paid_leg`] and [`opening_dispatch_allowed`], which are the two
-/// questions its flat walk genuinely has evidence for.
+/// A route with no `terminal_fallback` therefore never reaches this function, and adding the
+/// feature cannot change its behaviour: native selection, state handling and response delivery
+/// are untouched on the success path.
 #[allow(clippy::too_many_arguments)] // One argument per piece of evidence, varied in tests.
 pub fn authorize_terminal(
     capable: &[&str],

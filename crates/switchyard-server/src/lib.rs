@@ -7,15 +7,15 @@ mod audio_contract;
 mod capability_admission;
 mod capability_google_embed;
 mod capability_http;
-mod capability_live;
 mod capability_speech;
-mod capability_spatial;
 mod capability_surfaces;
 mod capability_transcribe;
+mod live_surface;
+mod robotics_surface;
 mod capabilities;
 pub mod config;
 mod metrics;
-mod named_decision;
+mod decision_surface;
 mod observability;
 mod redaction;
 mod response;
@@ -609,17 +609,16 @@ pub fn build_switchyard_router(state: ServerState) -> Router {
         // costs and permits is decided before the socket opens.
         .route(
             "/v1/live/{capability}",
-            get(capability_live::live_session),
+            get(live_surface::live_websocket),
         )
-        // Spatial reasoning returns validated coordinates, never prose: the response is
-        // parsed against the contract of the task the caller asked for.
-        .route("/v1/spatial", post(capability_spatial::spatial))
-        // A named typed decision: the caller names the lane and sends a typed request. No
-        // selection, no fallback, no prose.
-        .route(
-            "/v1/decisions/{name}",
-            post(named_decision::named_decision),
-        )
+        // Robotics spatial reasoning returns validated coordinates, never prose: the response
+        // is parsed against the contract of the task the caller asked for.
+        .route("/v1/robotics/spatial", post(robotics_surface::spatial))
+        // The retained typed decision surface. `/v1/decision` (singular, above) is upstream's
+        // routing preview and is a deliberately different endpoint; the plural is what current
+        // consumers call, and it is served by the same executor the internal decision path
+        // uses so the two cannot disagree about what a caller named.
+        .route("/v1/decisions", post(decision_surface::decisions))
         .route(
             "/v1/audio/transcriptions",
             post(capability_transcribe::transcriptions),

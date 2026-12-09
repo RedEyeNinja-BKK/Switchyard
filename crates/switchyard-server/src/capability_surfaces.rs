@@ -538,7 +538,7 @@ fn validate_stephen_rerank(
 ///
 /// The message names what it does expose, because "unknown id" without the real set is not
 /// actionable.
-fn unknown_capability(model: &str, available: &[String]) -> Response {
+pub(crate) fn unknown_capability(model: &str, available: &[String]) -> Response {
     error_body(
         StatusCode::NOT_FOUND,
         format!(

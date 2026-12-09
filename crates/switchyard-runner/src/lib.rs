@@ -17,6 +17,13 @@ mod algorithm_factory;
 pub mod capability;
 #[cfg(not(target_os = "wasi"))]
 mod config;
+// The decision executor and its wire transport. Both are HTTP- and credential-bearing, so
+// they are gated like every other HTTP-backed surface; the WASM FFI imports `AlgorithmSpec`
+// and never a decision lane.
+#[cfg(not(target_os = "wasi"))]
+pub mod decision_executor;
+#[cfg(not(target_os = "wasi"))]
+pub mod decision_transport;
 #[cfg(not(target_os = "wasi"))]
 mod eligibility;
 #[cfg(not(target_os = "wasi"))]

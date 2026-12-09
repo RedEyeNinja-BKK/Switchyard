@@ -26,6 +26,8 @@ use switchyard_protocol::{
 };
 
 use crate::algorithm_factory::AlgorithmAndModels;
+use crate::decision_executor;
+use crate::decision_transport;
 use crate::eligibility::{EligibilityPolicy, validate_labels};
 use crate::route::ExecutionLane;
 use crate::runner::ModelPropertiesProbe;
@@ -156,6 +158,22 @@ pub(crate) struct DeploymentConfig {
     decision_clients: BTreeMap<String, DecisionClientConfig>,
     #[serde(default)]
     decision_targets: BTreeMap<String, DecisionTargetConfig>,
+    /// Explicitly ordered decision lanes, by the identity a caller may name.
+    ///
+    /// A lane is the public form of one or more decision targets: the caller names a lane,
+    /// and the lane's declared order plus each target's own eligibility decide which backend
+    /// answers. Target names are an internal binding and are never exposed as aliases.
+    #[serde(default)]
+    decision_lanes: BTreeMap<String, DecisionLaneConfig>,
+    /// The lane that serves a request naming no lane at all.
+    #[serde(default)]
+    default_decision_lane: Option<String>,
+    /// Decision lanes that compose child POLICY lanes rather than physical targets.
+    ///
+    /// A tier over families references its families, so each keeps its own identity, stays
+    /// independently addressable, and its policy change is inherited rather than copied.
+    #[serde(default)]
+    decision_lane_composition: BTreeMap<String, DecisionLaneCompositionConfig>,
     /// Specialized capability endpoints, by configuration name.
     ///
     /// Declared here so one deployment document states every surface it serves. The same
@@ -1326,34 +1344,275 @@ impl DeploymentConfig {
             self.quota.as_ref().map(|quota| quota.state_dir.as_path()),
         )
         .map_err(RunnerError::configuration)?;
-        // Decision lanes are the same decision targets a route calls as its judges, reached
-        // directly by name. Built from the same resolved client map, so a lane and a judge
-        // pointing at one target share one client and one set of credentials: two clients for
-        // one target is how a budget gets charged twice or not at all.
-        let mut decision_lanes = BTreeMap::new();
-        for (name, target) in &self.decision_targets {
-            let Some(client) = decision_clients.get(&target.decision_client) else {
-                // `validate` already refuses an unknown decision client, so this is not
-                // reachable from a loaded document. Skipping rather than unwrapping keeps a
-                // resolution bug from taking the process down with it.
-                continue;
+        // Decision lanes, built from the SAME resolved target and client maps the routes use.
+        // A lane and a route judge pointing at one target share one credential and one set of
+        // counters: two clients for one target is how a budget gets charged twice or not at
+        // all.
+        //
+        // An explicit lane is an ordered list of targets, and its identity is its configured
+        // name. Configuring a target does not by itself publish that target's name as a
+        // caller-visible alias; only a `[decision_lanes.*]` entry does that.
+        self.validate_decision_lane_composition()?;
+        let mut lane_handles: BTreeMap<String, decision_executor::LaneResolverHandle> =
+            BTreeMap::new();
+        for (name, lane_config) in &self.decision_lanes {
+            let names: Vec<&str> = lane_config.targets.iter().map(String::as_str).collect();
+            let Some(resolver) = self.build_decision_resolver(&names, &allowances, &governor)
+            else {
+                // A declared lane whose targets resolve to nothing is a configuration fault,
+                // not an empty lane: serving it would claim an identity with no backend.
+                return Err(RunnerError::configuration(format!(
+                    "decision lane {name} resolves to no decision targets"
+                )));
             };
-            decision_lanes.insert(
+            lane_handles.insert(
                 name.clone(),
-                crate::runner::DecisionLane {
-                    name: name.clone(),
-                    model: target.id.clone(),
-                    client: Arc::clone(client),
+                decision_executor::LaneResolverHandle {
+                    resolver: Arc::new(resolver),
                 },
             );
         }
-        let runner = Runner::new(routes)
+        let lane_composition = self.resolve_decision_lane_composition(&lane_handles)?;
+        if let Some(default) = self.default_decision_lane.as_deref()
+            && !lane_handles.contains_key(default)
+            && !self.decision_lane_composition.contains_key(default)
+        {
+            return Err(RunnerError::configuration(format!(
+                "default_decision_lane {default} is not a configured decision lane or composition"
+            )));
+        }
+
+        let mut runner = Runner::new(routes)
             .with_fallback_url(fallback_base_url)
             .with_provider_api_keys(provider_api_keys)
             .with_model_properties_probes(model_properties_probes)
-            .with_decision_lanes(decision_lanes)
             .with_capabilities(capabilities);
+        for (name, lane_config) in &self.decision_lanes {
+            let Some(handle) = lane_handles.get(name) else {
+                continue;
+            };
+            runner = runner.with_decision_lane(
+                name.clone(),
+                Arc::clone(&handle.resolver),
+                lane_config.types.clone(),
+            );
+        }
+        if let Some(default) = &self.default_decision_lane {
+            runner = runner.with_default_decision_lane(default.clone());
+        }
+        for (name, lane) in lane_composition {
+            runner = runner.with_composed_decision_lane(name, lane);
+        }
         Ok(runner)
+    }
+
+    /// Rejects a composition that could not be honoured, before anything is served.
+    ///
+    /// Three faults are refused here rather than at request time: an empty child list, a name
+    /// declared both as a target lane and as a composition, and a duplicate or unknown child.
+    /// A cycle is refused by [`Self::validate_decision_lane_acyclic`].
+    fn validate_decision_lane_composition(&self) -> RunnerResult<()> {
+        for (name, composition) in &self.decision_lane_composition {
+            let children = &composition.children;
+            if children.is_empty() {
+                return Err(RunnerError::configuration(format!(
+                    "decision lane {name} must list at least one child lane"
+                )));
+            }
+            // A name may not be both a physical lane and a composed lane: the two are
+            // different mechanisms, and silently preferring one would make the other's policy
+            // unreachable.
+            if self.decision_lanes.contains_key(name) {
+                return Err(RunnerError::configuration(format!(
+                    "decision lane {name} is declared both as a target lane and as a composed lane"
+                )));
+            }
+            let mut seen: Vec<&str> = Vec::new();
+            for child in children {
+                if child == name {
+                    return Err(RunnerError::configuration(format!(
+                        "decision lane {name} lists itself as a child"
+                    )));
+                }
+                if seen.contains(&child.as_str()) {
+                    return Err(RunnerError::configuration(format!(
+                        "decision lane {name} lists child lane {child} more than once"
+                    )));
+                }
+                if !self.decision_lanes.contains_key(child.as_str())
+                    && !self.decision_lane_composition.contains_key(child.as_str())
+                {
+                    return Err(RunnerError::configuration(format!(
+                        "decision lane {name} references unknown child lane {child}"
+                    )));
+                }
+                seen.push(child.as_str());
+            }
+        }
+        self.validate_decision_lane_acyclic()
+    }
+
+    /// Rejects a composition cycle, so a configuration that would recurse at request time is
+    /// refused at load instead.
+    fn validate_decision_lane_acyclic(&self) -> RunnerResult<()> {
+        /// Depth-first walk with the current path on the stack.
+        fn walk(
+            composition: &BTreeMap<String, DecisionLaneCompositionConfig>,
+            lane: &str,
+            path: &mut Vec<String>,
+        ) -> Result<(), String> {
+            if let Some(start) = path.iter().position(|entry| entry == lane) {
+                let mut cycle: Vec<&str> = path[start..].iter().map(String::as_str).collect();
+                cycle.push(lane);
+                return Err(cycle.join(" -> "));
+            }
+            let Some(entry) = composition.get(lane) else {
+                return Ok(());
+            };
+            path.push(lane.to_string());
+            for child in &entry.children {
+                if composition.contains_key(child.as_str()) {
+                    walk(composition, child.as_str(), path)?;
+                }
+            }
+            path.pop();
+            Ok(())
+        }
+
+        let mut lanes: Vec<&String> = self.decision_lane_composition.keys().collect();
+        lanes.sort();
+        for lane in lanes {
+            let mut path = Vec::new();
+            if let Err(cycle) = walk(&self.decision_lane_composition, lane.as_str(), &mut path) {
+                return Err(RunnerError::configuration(format!(
+                    "decision lane composition contains a cycle: {cycle}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Flattens each composed lane into its ordered children once, at load, so a request walks
+    /// a precomputed list and a child that could not be built is a load failure.
+    fn resolve_decision_lane_composition(
+        &self,
+        lanes: &BTreeMap<String, decision_executor::LaneResolverHandle>,
+    ) -> RunnerResult<Vec<(String, decision_executor::ComposedLane)>> {
+        let mut resolved = Vec::with_capacity(self.decision_lane_composition.len());
+        for (name, composition) in &self.decision_lane_composition {
+            let children = &composition.children;
+            let mut ordered = Vec::with_capacity(children.len());
+            for child in children {
+                // A composed child is legal and is resolved recursively at request time;
+                // requiring it to hold targets here would forbid a tier of tiers. It is
+                // accepted only if it is itself a composition, and cycles were already
+                // rejected above.
+                let is_leaf = lanes.contains_key(child.as_str());
+                let is_composite = self.decision_lane_composition.contains_key(child.as_str());
+                if !is_leaf && !is_composite {
+                    return Err(RunnerError::configuration(format!(
+                        "decision lane {name} composes child lane {child}, which resolved to no \
+                         decision targets"
+                    )));
+                }
+                ordered.push(child.clone());
+            }
+            resolved.push((
+                name.clone(),
+                decision_executor::ComposedLane {
+                    children: ordered,
+                    selection: composition.selection,
+                },
+            ));
+        }
+        Ok(resolved)
+    }
+
+    /// Builds the ordered candidate list of one decision lane.
+    ///
+    /// Returns `None` when any named target does not resolve. A lane listing an unresolvable
+    /// target is a fault rather than a shorter lane: silently dropping a candidate would make
+    /// the remaining order mean something the document does not say.
+    fn build_decision_resolver(
+        &self,
+        target_names: &[&str],
+        allowances: &HashMap<(String, ModelId), Arc<DailyRequestAllowance>>,
+        governor: &Arc<QuotaGovernor>,
+    ) -> Option<decision_executor::DecisionResolver> {
+        let mut candidates = Vec::new();
+        for name in target_names {
+            let target = self.targets.get(*name)?;
+            let client = self.llm_clients.get(&target.llm_client)?;
+            let transport = target.decision_transport?;
+            let credential = target
+                .decision_api_key_env
+                .as_deref()
+                .map(|variable| std::env::var(variable).ok())
+                .unwrap_or(None);
+            let url = format!(
+                "{}{}",
+                target
+                    .decision_base_url
+                    .clone()
+                    .unwrap_or_else(|| client.base_url.as_str().to_string())
+                    .trim_end_matches('/'),
+                target
+                    .decision_path
+                    .clone()
+                    .unwrap_or_else(|| transport.path().to_string())
+            );
+            candidates.push(decision_executor::DecisionCandidate {
+                name: (*name).to_string(),
+                model: target.id.to_string(),
+                transport,
+                url,
+                api_key: credential,
+                api_key_env: target.decision_api_key_env.clone(),
+                supported_types: target
+                    .supported_types
+                    .unwrap_or(decision_transport::SupportedTypes::ALL),
+                state_forms: target.state_forms,
+                budget: self.decision_lane_budget(target, allowances, governor),
+            });
+        }
+        (!candidates.is_empty()).then_some(decision_executor::DecisionResolver { candidates })
+    }
+
+    /// The provider budgets one decision backend's calls are charged to.
+    ///
+    /// A decision call is one request to one physical model, so it draws on exactly the budgets
+    /// the same model draws on when it is used for generation: the same quota group, the same
+    /// daily counter, the same minute window. Two counters for one model would let a deployment
+    /// hold two allowances the provider never granted.
+    fn decision_lane_budget(
+        &self,
+        target: &TargetConfig,
+        allowances: &HashMap<(String, ModelId), Arc<DailyRequestAllowance>>,
+        governor: &Arc<QuotaGovernor>,
+    ) -> Option<Arc<decision_executor::DecisionBudget>> {
+        let group = self.allowance_group(target);
+        let allowance = allowances.get(&self.allowance_key(target, &group)).cloned();
+        let limits = WindowLimits {
+            requests_per_minute: target.requests_per_minute,
+            input_tokens_per_minute: target.input_tokens_per_minute,
+        };
+        let pacing = if limits.is_unlimited() {
+            None
+        } else {
+            Some(Arc::new(PacedQuota::new(
+                Arc::clone(governor),
+                GovernorKey::new(group, target.id.clone(), "decide"),
+                limits,
+                self.admission_margin(target),
+            )))
+        };
+        if allowance.is_none() && pacing.is_none() {
+            return None;
+        }
+        Some(Arc::new(decision_executor::DecisionBudget {
+            allowance,
+            pacing,
+        }))
     }
 
     // Alternatives preserve the router's existing roles and never chain.
@@ -2610,6 +2869,45 @@ enum DecisionFormat {
     OpenaiDecisions,
 }
 
+/// One explicitly ordered decision lane.
+///
+/// Candidate order is a routing decision, so it is stated rather than inferred. An ordered
+/// list that merely happened to be sorted by name would make a deployment's behaviour depend
+/// on target spelling.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DecisionLaneConfig {
+    /// Decision targets in preference order. Each must be a decision target, appear once,
+    /// and exist.
+    pub(crate) targets: Vec<String>,
+    /// When set, this lane serves only requests of these question kinds. Different kinds can
+    /// genuinely have different best orders, so the split is per type rather than one ranking
+    /// applied to everything.
+    #[serde(default)]
+    pub(crate) types: Vec<decision_transport::QuestionKind>,
+}
+
+/// A decision lane composed of child POLICY lanes.
+///
+/// Children are lane names, not targets. Each child keeps its own question-kind eligibility
+/// and failure policy in process, and the parent adds selection between them. Keeping the
+/// reference rather than flattening it is what lets a family stay independently addressable
+/// and its policy stay single-sourced.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DecisionLaneCompositionConfig {
+    /// Child decision lane names in preference order.
+    pub(crate) children: Vec<String>,
+    /// How this lane selects between its children.
+    ///
+    /// Absent means [`decision_executor::LaneSelection::Ordered`], the historic behaviour, so
+    /// a manifest that does not name a policy keeps its meaning. The policy is stated here
+    /// rather than inferred from the lane's name: renaming a lane must not change how it
+    /// routes.
+    #[serde(default)]
+    pub(crate) selection: decision_executor::LaneSelection,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DecisionTargetConfig {
@@ -2710,6 +3008,26 @@ struct TargetConfig {
     /// same 429 in turn.
     #[serde(default)]
     cooldown_group: Option<String>,
+    /// Wire family this target speaks when serving a typed decision call.
+    #[serde(default)]
+    decision_transport: Option<decision_transport::DecisionTransport>,
+    /// Question kinds this target currently answers. A request carrying any other kind
+    /// excludes the target before dispatch rather than provoking a provider rejection.
+    #[serde(default)]
+    supported_types: Option<decision_transport::SupportedTypes>,
+    /// State shapes this target accepts. Unset accepts every shape.
+    #[serde(default)]
+    state_forms: decision_transport::StateForms,
+    /// Path for a typed decision call, when the backend does not use its default.
+    #[serde(default)]
+    decision_path: Option<String>,
+    /// Base URL for a typed decision call, when the decision backend is not the
+    /// completion endpoint this target's client points at.
+    #[serde(default)]
+    decision_base_url: Option<String>,
+    /// Environment variable holding the decision backend's credential.
+    #[serde(default)]
+    decision_api_key_env: Option<String>,
 }
 
 /// The deployment's cost statement for one target.

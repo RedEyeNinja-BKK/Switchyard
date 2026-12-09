@@ -28,29 +28,34 @@ pub struct Runner {
     /// during resolution, so an id that survives to here is one the deployment can actually
     /// serve. Empty is the correct state for a deployment that declares no `[capabilities]`.
     capabilities: BTreeMap<String, crate::capability::ResolvedCapability>,
-    /// Decision targets resolved at load and keyed by their configured name.
+    /// Decision lanes resolved at load and keyed by their configured logical identity.
     ///
     /// A route references decision targets by name for its judges; this map is what lets the
-    /// same target be called **directly**, as its own lane, without inventing a route that
-    /// exists only to reach it. Keyed by the configured target name, which is the name the
-    /// deployment already uses.
-    decision_lanes: BTreeMap<String, DecisionLane>,
+    /// same set of targets be served as a **lane**, with each target's own eligibility and a
+    /// declared order, without inventing a route that exists only to reach them.
+    decision_lanes: BTreeMap<String, Lane>,
+    /// The lane that serves a request naming no lane. Never inferred from map order.
+    default_decision_lane: Option<String>,
+    /// Lanes that compose child POLICY lanes, keyed by the composed lane's own name.
+    decision_lane_composition: BTreeMap<String, crate::decision_executor::ComposedLane>,
 }
 
 /// One addressable decision lane.
 ///
-/// A decision lane is one model on one client, called once with a typed request. It is not a
-/// route: there is nothing to select between, so there is no algorithm, no candidate list and
-/// no fallback ordering. A caller that wants selection uses `/v1/decision`; a caller that
-/// knows which judge it wants uses this.
+/// A lane is an ORDERED LIST of physical decision candidates sharing one logical identity,
+/// plus the question kinds that identity serves. It is deliberately not a single client: a
+/// lane is where eligibility, candidate order and fallback live, so a request that the first
+/// candidate cannot serve is answered by the next instead of failing the identity.
+///
+/// This replaced an earlier shape that held one `model` and one `RoutedDecisionClient` and
+/// called it directly. That shape could not express a composition, could not fall back, and
+/// exposed configured target names as if they were public routing aliases.
 #[derive(Clone)]
-pub struct DecisionLane {
-    /// Configured target name, as the deployment declared it.
-    pub name: String,
-    /// Provider-side model this lane calls.
-    pub model: ModelId,
-    /// Fully built client for that model, already translating the wire.
-    pub client: Arc<dyn switchyard_protocol::RoutedDecisionClient>,
+pub struct Lane {
+    /// The lane's ordered candidates.
+    pub resolver: std::sync::Arc<crate::decision_executor::DecisionResolver>,
+    /// The question kinds this lane serves. Empty means every kind.
+    pub types: Vec<crate::decision_transport::QuestionKind>,
 }
 
 /// Borrowed model metadata returned while listing routes.
@@ -109,6 +114,8 @@ impl Runner {
             model_properties_probes: BTreeMap::new(),
             capabilities: BTreeMap::new(),
             decision_lanes: BTreeMap::new(),
+            default_decision_lane: None,
+            decision_lane_composition: BTreeMap::new(),
         }
     }
 
@@ -142,23 +149,170 @@ impl Runner {
     /// Takes already-resolved capabilities rather than configuration: resolution is where a
     /// capability without a servable client is dropped and where budgets are attached, and
     /// doing that here would put a second, subtly different resolver on the serving path.
-    /// Registers decision targets that may be called directly by name.
-    pub fn with_decision_lanes(mut self, lanes: BTreeMap<String, DecisionLane>) -> Self {
-        self.decision_lanes = lanes;
+    /// Registers a decision lane.
+    ///
+    /// A lane's public identity is its NAME, resolved by [`Runner::named_decision_lane`]. An
+    /// unscoped lane is NOT promoted to a default implicitly: which lane happened to be
+    /// registered first must never decide a deployment's public identity, and
+    /// promotion-by-registration is exactly that. A default is declared explicitly with
+    /// [`Runner::with_default_decision_lane`] and is only the fallback for a request that
+    /// names no lane at all.
+    pub fn with_decision_lane(
+        mut self,
+        name: impl Into<String>,
+        resolver: std::sync::Arc<crate::decision_executor::DecisionResolver>,
+        types: Vec<crate::decision_transport::QuestionKind>,
+    ) -> Self {
+        let name = name.into();
+        self.decision_lanes.insert(name, Lane { resolver, types });
         self
     }
 
-    /// Resolves a named decision lane.
+    /// Declares the lane that serves a request which names no lane.
     ///
-    /// `None` means this deployment does not expose that lane by name. Returning an empty
-    /// response would claim an answer nobody produced.
-    pub fn decision_lane(&self, name: &str) -> Option<&DecisionLane> {
-        self.decision_lanes.get(name)
+    /// This is a fallback identity, not a routing rule, so it cannot override an explicitly
+    /// requested lane. Declaring it is deliberate rather than inferred.
+    pub fn with_default_decision_lane(mut self, name: impl Into<String>) -> Self {
+        self.default_decision_lane = Some(name.into());
+        self
     }
 
-    /// Names of the decision lanes exposed for direct use, sorted for a stable listing.
-    pub fn decision_lane_names(&self) -> impl Iterator<Item = &str> {
-        self.decision_lanes.keys().map(String::as_str)
+    /// Registers a decision lane that composes child POLICY lanes in declared order.
+    ///
+    /// The child lanes are resolved in process through the same named-lane mechanism, so a
+    /// tier inherits each child's candidate order, question-kind eligibility, failure policy
+    /// and telemetry instead of a copied list of physical targets.
+    pub fn with_decision_lane_composition(
+        mut self,
+        name: impl Into<String>,
+        children: Vec<String>,
+    ) -> Self {
+        self.decision_lane_composition.insert(
+            name.into(),
+            crate::decision_executor::ComposedLane {
+                children,
+                selection: crate::decision_executor::LaneSelection::Ordered,
+            },
+        );
+        self
+    }
+
+    /// Registers a composed decision lane with an explicit selection policy.
+    pub fn with_composed_decision_lane(
+        mut self,
+        name: impl Into<String>,
+        lane: crate::decision_executor::ComposedLane,
+    ) -> Self {
+        self.decision_lane_composition.insert(name.into(), lane);
+        self
+    }
+
+    /// The configured name of the lane that serves every question kind.
+    pub fn decision_lane_name(&self) -> Option<&str> {
+        self.default_decision_lane.as_deref()
+    }
+
+    /// Resolves the lane a caller named EXPLICITLY, by its own name.
+    ///
+    /// An explicit identity is authoritative and is never overridden by the default lane or
+    /// by any question-kind selection. A request that names a configured lane therefore
+    /// executes that lane's own policy, which is what makes independent policy lanes
+    /// addressable at the same time instead of contending for one implicit slot.
+    pub fn named_decision_lane(&self, requested: &str) -> Option<&Lane> {
+        if requested.is_empty() {
+            return None;
+        }
+        self.decision_lanes.get(requested)
+    }
+
+    /// A lane's child policy lanes, when it composes other lanes instead of targets.
+    pub fn decision_lane_children(&self, lane: &str) -> Option<&[String]> {
+        self.decision_lane_composition
+            .get(lane)
+            .map(|composed| composed.children.as_slice())
+    }
+
+    /// A composed lane's selection policy, when it composes other lanes.
+    pub fn decision_lane_selection(
+        &self,
+        lane: &str,
+    ) -> Option<crate::decision_executor::LaneSelection> {
+        self.decision_lane_composition
+            .get(lane)
+            .map(|composed| composed.selection)
+    }
+
+    /// Every lane's resolver, for a caller resolving a named identity.
+    pub fn decision_lane_handles(
+        &self,
+    ) -> BTreeMap<String, crate::decision_executor::LaneResolverHandle> {
+        self.decision_lanes
+            .iter()
+            .map(|(name, lane)| {
+                (
+                    name.clone(),
+                    crate::decision_executor::LaneResolverHandle {
+                        resolver: std::sync::Arc::clone(&lane.resolver),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The named composition, so a caller can serve a composed lane by its own name.
+    pub fn decision_lane_composition_map(
+        &self,
+    ) -> BTreeMap<String, crate::decision_executor::ComposedLane> {
+        self.decision_lane_composition.clone()
+    }
+
+    /// Whether the named lane composes child lanes rather than holding physical targets.
+    pub fn decision_lane_is_composite(&self, lane: &str) -> bool {
+        self.decision_lane_composition.contains_key(lane)
+    }
+
+    /// Every decision lane that composes child lanes, for diagnostics and validation.
+    pub fn decision_lane_compositions(
+        &self,
+    ) -> &BTreeMap<String, crate::decision_executor::ComposedLane> {
+        &self.decision_lane_composition
+    }
+
+    /// Selects the lane that serves a request, by its question kinds.
+    ///
+    /// A lane scoped to exactly this request's kinds wins over a broader one, so a
+    /// type-specific order is never shadowed by the general lane. A request no lane covers
+    /// is reported as such rather than falling through to whichever lane happens to be
+    /// registered first.
+    pub fn lane_for_request(
+        &self,
+        request: &switchyard_protocol::DecisionRequest,
+    ) -> Option<&Lane> {
+        // Scoped lanes are considered before the unscoped one, so a type-specific order is
+        // never shadowed by the general lane. Registering lanes in a sorted map means
+        // iteration order alone must not decide this.
+        let mut scoped: Option<&Lane> = None;
+        for lane in self.decision_lanes.values() {
+            if lane.types.is_empty() {
+                continue;
+            }
+            if !crate::decision_transport::lane_serves(&lane.types, request) {
+                continue;
+            }
+            let best_fit = scoped.map_or(usize::MAX, |current| current.types.len());
+            if lane.types.len() < best_fit {
+                scoped = Some(lane);
+            } else if lane.types.len() == best_fit {
+                // Two lanes claim the same kinds; that is ambiguous, so neither is used.
+                return None;
+            }
+        }
+        if scoped.is_some() {
+            return scoped;
+        }
+        self.decision_lanes
+            .values()
+            .find(|lane| crate::decision_transport::lane_serves(&lane.types, request))
     }
 
     pub fn with_capabilities(

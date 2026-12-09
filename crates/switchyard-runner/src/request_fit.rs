@@ -12,7 +12,7 @@
 
 use crate::{MediaCarrier, ModelCapabilities};
 use serde_json::Value;
-use switchyard_protocol::{ContentBlock, LlmRequest, MediaSource, Role};
+use switchyard_protocol::{ContentBlock, LlmRequest, MediaSource, Role, ToolChoice};
 
 /// Return the first explicitly disabled capability used by decoded or preserved input.
 /// Forwarding can retain provider JSON fields that decoding omits.
@@ -80,16 +80,43 @@ pub fn unsupported_capability(
 /// request and the preserved body both, because a caller may send either spelling and a
 /// target must not be selected on one of them only.
 pub fn wants_tools(request: &LlmRequest, body: &Value) -> bool {
+    // The spellings that mean "do not call a tool" are NOT wanting one. `tool_choice: "none"`,
+    // `function_call: "none"` and `parallel_tool_calls: false` are all explicit refusals to
+    // use tools, and OpenAI, Anthropic and the Responses API all let a caller send them with
+    // real tool definitions present. Counting the key's presence alone made this function
+    // answer `true` for a request that had just said no, which refused a servable request.
+    //
+    // `ToolChoice::None` is the decoded form of the same statement, so it is excluded for the
+    // same reason. This is deliberately the exact rule the ingress check already enforced:
+    // one predicate, two callers, no second opinion about what a "none" means.
     !request.tools.is_empty()
-        || request.tool_choice.is_some()
+        || request
+            .tool_choice
+            .as_ref()
+            .is_some_and(|choice| !matches!(choice, ToolChoice::None))
         || ["tools", "functions"].iter().any(|key| {
             body.get(key)
                 .and_then(Value::as_array)
                 .is_some_and(|tools| !tools.is_empty())
         })
-        || ["tool_choice", "parallel_tool_calls", "function_call"]
-            .iter()
-            .any(|key| body.get(key).is_some_and(|value| !value.is_null()))
+        || body.get("tool_choice").is_some_and(is_tool_choice_enabled)
+        || body
+            .get("function_call")
+            .is_some_and(|value| !value.is_null() && value.as_str() != Some("none"))
+        || body
+            .get("parallel_tool_calls")
+            .is_some_and(|value| !value.is_null() && value.as_bool() != Some(false))
+}
+
+/// Whether a preserved `tool_choice` value asks for a tool.
+///
+/// Mirrors the ingress rule exactly, including the object spelling
+/// `{"type": "none"}`: the key being present is not the question, and answering the
+/// presence question instead is the defect this function exists to avoid.
+fn is_tool_choice_enabled(value: &Value) -> bool {
+    !value.is_null()
+        && value.as_str() != Some("none")
+        && value.get("type").and_then(Value::as_str) != Some("none")
 }
 
 /// Whether the request carries a tool call made earlier in the conversation.
@@ -158,8 +185,14 @@ fn preserved_tool_lineage(body: &Value) -> bool {
 /// Video and audio, refused unless the route states it can read the medium.
 ///
 /// `vision` is a declaration about images and says nothing about video: a target that
-/// accepts images need not accept video, and the providers behind the two differ. Audio
-/// has no declaration at all, so no route can admit it.
+/// accepts images need not accept video, and the providers behind the two differ.
+///
+/// Audio is deliberately NOT decided here. The ingress check this function must agree with
+/// does not refuse audio at all: audio travels on its own serving lanes, and a refusal in a
+/// shared predicate would take those lanes down for every target rather than filtering one.
+/// When this module checked it unconditionally, the per-target filter below would have
+/// excluded every target a transcription or speech request could use — a routing outage
+/// dressed as a capability check. An `audio` declaration is a separate, later decision.
 ///
 /// When video is declared, the carrier is checked as well: an endpoint that reads inline
 /// media but cannot fetch a URL must not receive a `video_url` part, or the provider answers
@@ -170,9 +203,6 @@ fn unsupported_media(
     request: &LlmRequest,
     body: &Value,
 ) -> Option<&'static str> {
-    if request_media(request, body, &|medium| medium == "audio").is_some() {
-        return Some("audio");
-    }
     // Each medium's carrier is checked against that medium's own blocks. Narrowing video
     // must not disturb an image request the same endpoint serves, so the two never read
     // each other's parts: `image_url` is not a video carrier fact and `video_url` is not an
@@ -1304,10 +1334,15 @@ mod tests {
     }
 
     /// `vision` is a declaration about images. Enabling it, or leaving every capability
-    /// undeclared, must not admit video or audio: video needs its own declaration and audio
-    /// has none, so both are refused before any target sees them.
+    /// undeclared, must not admit video: video needs its own declaration, so it is refused
+    /// before any target sees it.
+    ///
+    /// Audio is deliberately absent from this table. It is not refused here, because the
+    /// ingress rule this predicate must agree with does not refuse it, and audio reaches the
+    /// provider on its own serving lanes. Asserting a refusal here is what previously made the
+    /// per-target filter exclude every target a speech or transcription request could use.
     #[test]
-    fn media_is_refused_without_a_video_declaration() -> TestResult {
+    fn video_is_refused_without_a_video_declaration() -> TestResult {
         let cases = [
             (
                 OpenAiChat,
@@ -1318,13 +1353,6 @@ mod tests {
                 ]}]}),
             ),
             (
-                OpenAiChat,
-                "audio",
-                json!({"messages": [{"role": "user", "content": [
-                    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
-                ]}]}),
-            ),
-            (
                 OpenAiResponses,
                 "video",
                 json!({"input": [{"role": "user", "content": [
@@ -1332,24 +1360,10 @@ mod tests {
                 ]}]}),
             ),
             (
-                OpenAiResponses,
-                "audio",
-                json!({"input": [{"role": "user", "content": [
-                    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
-                ]}]}),
-            ),
-            (
                 AnthropicMessages,
                 "video",
                 json!({"messages": [{"role": "user", "content": [
                     {"type": "video", "source": {"type": "url", "url": "https://example.test/clip.mp4"}}
-                ]}]}),
-            ),
-            (
-                AnthropicMessages,
-                "audio",
-                json!({"messages": [{"role": "user", "content": [
-                    {"type": "audio", "source": {"type": "base64", "media_type": "audio/wav", "data": "AAAA"}}
                 ]}]}),
             ),
         ];
@@ -1372,6 +1386,52 @@ mod tests {
         Ok(())
     }
 
+    /// Audio is not this predicate's decision, in any spelling.
+    ///
+    /// The check that guards dispatch must not answer a question the ingress does not ask:
+    /// a refusal here is applied to every target of a route, so it would take the speech and
+    /// transcription lanes down rather than filter an ineligible member out of them.
+    #[test]
+    fn audio_is_not_refused_by_the_capability_predicate() -> TestResult {
+        let cases = [
+            (
+                OpenAiChat,
+                json!({"messages": [{"role": "user", "content": [
+                    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+                ]}]}),
+            ),
+            (
+                OpenAiResponses,
+                json!({"input": [{"role": "user", "content": [
+                    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+                ]}]}),
+            ),
+            (
+                AnthropicMessages,
+                json!({"messages": [{"role": "user", "content": [
+                    {"type": "audio", "source": {"type": "base64", "media_type": "audio/wav", "data": "AAAA"}}
+                ]}]}),
+            ),
+        ];
+        for (format, body) in cases {
+            let request = decode_request(format, &body)?;
+            for capabilities in [
+                ModelCapabilities::default(),
+                ModelCapabilities {
+                    video: Some(true),
+                    ..Default::default()
+                },
+            ] {
+                assert_eq!(
+                    unsupported_capability(capabilities, &request, &body),
+                    None,
+                    "audio is not a capability refusal: {body}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Plain text is unaffected by the media rule.
     #[test]
     fn text_is_admitted_after_the_media_rule() -> TestResult {
@@ -1384,24 +1444,34 @@ mod tests {
         Ok(())
     }
 
-    /// Media can survive forwarding as a key beside `content`, with no `type` to match.
+    /// Video can survive forwarding as a key beside `content`, with no `type` to match.
+    ///
+    /// Audio is checked separately: it must survive as a bare key WITHOUT being refused, which
+    /// is the pair of assertions below.
     #[test]
-    fn media_preserved_as_a_bare_key_is_refused() -> TestResult {
+    fn video_preserved_as_a_bare_key_is_refused() -> TestResult {
         let video = json!({"messages": [{"role": "user", "content": "hello",
             "video": {"url": "https://example.test/clip.mp4"}}]});
+        let request = decode_request(OpenAiChat, &video)?;
+        assert_eq!(
+            unsupported_capability(ModelCapabilities::default(), &request, &video),
+            Some("video"),
+            "{video}"
+        );
+        Ok(())
+    }
+
+    /// An audio key preserved beside `content` is not a capability refusal.
+    #[test]
+    fn audio_preserved_as_a_bare_key_is_not_refused() -> TestResult {
         let audio = json!({"input": [{"role": "user", "content": "hello",
             "audio": {"data": "AAAA", "format": "wav"}}]});
-        for (format, body, capability) in [
-            (OpenAiChat, video, "video"),
-            (OpenAiResponses, audio, "audio"),
-        ] {
-            let request = decode_request(format, &body)?;
-            assert_eq!(
-                unsupported_capability(ModelCapabilities::default(), &request, &body),
-                Some(capability),
-                "{body}"
-            );
-        }
+        let request = decode_request(OpenAiResponses, &audio)?;
+        assert_eq!(
+            unsupported_capability(ModelCapabilities::default(), &request, &audio),
+            None,
+            "{audio}"
+        );
         Ok(())
     }
 
@@ -1517,9 +1587,13 @@ mod tests {
         Ok(())
     }
 
-    /// Audio has no declaration at all, so a route declaring video must not widen into it.
+    /// A request carrying BOTH video and audio is decided by video alone.
+    ///
+    /// This is the mixed-medium case: the capability predicate must answer about the medium it
+    /// owns and stay silent about the one it does not, or a route that legitimately carries
+    /// audio alongside video would be refused for a reason the ingress never raises.
     #[test]
-    fn audio_is_refused_even_when_video_is_declared() -> TestResult {
+    fn a_video_declaration_decides_the_video_half_of_a_mixed_request() -> TestResult {
         let body = json!({"input": [{"role": "user", "content": [
             {"type": "input_video", "video_url": "https://example.test/clip.mp4"},
             {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
@@ -1534,8 +1608,14 @@ mod tests {
                 &request,
                 &body
             ),
-            Some("audio"),
-            "a video declaration must not admit audio"
+            None,
+            "with video declared, only audio remains and audio is not this predicate's refusal"
+        );
+        // Without the declaration the same request is a video refusal, not an audio one.
+        assert_eq!(
+            unsupported_capability(ModelCapabilities::default(), &request, &body),
+            Some("video"),
+            "the undeclared medium is the one reported"
         );
         Ok(())
     }

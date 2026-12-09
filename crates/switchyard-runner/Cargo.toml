@@ -35,5 +35,11 @@ switchyard-llm-client.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 futures-util.workspace = true
+# The request-fit tests must read a real wire body through the same decoders the
+# serving path uses: a hand-built `LlmRequest` would prove the predicate against a
+# shape no caller produces. That makes the translation crate a test-only dependency;
+# it is not a dependency of the library itself, and it does not depend on this crate,
+# so this cannot form a cycle.
+switchyard-translation = { path = "../switchyard-translation", version = "0.4.0" }
 tokio.workspace = true
 wiremock.workspace = true

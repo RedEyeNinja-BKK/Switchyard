@@ -4,142 +4,27 @@
 //! Reject inputs that the selected route explicitly disables.
 
 use serde_json::Value;
-use switchyard_protocol::{ContentBlock, LlmRequest, ToolChoice};
+use switchyard_protocol::LlmRequest;
 use switchyard_runner::ModelCapabilities;
 
 /// Return the first explicitly disabled capability used by decoded or preserved input.
-/// Forwarding can retain provider JSON fields that decoding omits.
+///
+/// This is a delegation, deliberately. The same question is asked twice on the way to a
+/// provider: once here, before dispatch, and once in the runner, to decide which members of a
+/// pool a request may be sent to. Two implementations of it are not redundancy, they are a
+/// correctness hazard — they agree today and diverge silently the first time either is edited.
+/// Measured on this change: the runner's copy had grown an unconditional audio refusal the
+/// ingress did not have, which would have removed every target from the speech lanes instead
+/// of filtering one, and its tool predicate had stopped excluding `tool_choice: "none"`.
+///
+/// So the runner owns the rule and this call site reads it. The gate and the filter can now
+/// only ever give the same answer.
 pub(crate) fn unsupported_capability(
     capabilities: ModelCapabilities,
     request: &LlmRequest,
     body: &Value,
 ) -> Option<&'static str> {
-    if capabilities.reasoning == Some(false)
-        && (request.reasoning.effort.is_some()
-            || request
-                .reasoning
-                .raw
-                .as_ref()
-                .is_some_and(|value| !value.is_null())
-            || ["reasoning", "reasoning_effort", "thinking"]
-                .iter()
-                .any(|key| body.get(key).is_some_and(|value| !value.is_null()))
-            || body
-                .pointer("/output_config/effort")
-                .is_some_and(|value| !value.is_null()))
-    {
-        return Some("reasoning");
-    }
-    if capabilities.tool_calling == Some(false)
-        && (!request.tools.is_empty()
-            || request
-                .tool_choice
-                .as_ref()
-                .is_some_and(|choice| !matches!(choice, ToolChoice::None))
-            || ["tools", "functions"].iter().any(|key| {
-                body.get(key)
-                    .and_then(Value::as_array)
-                    .is_some_and(|tools| !tools.is_empty())
-            })
-            || body.get("tool_choice").is_some_and(is_tool_choice_enabled)
-            || body
-                .get("function_call")
-                .is_some_and(|value| !value.is_null() && value.as_str() != Some("none"))
-            || body
-                .get("parallel_tool_calls")
-                .is_some_and(|value| !value.is_null() && value.as_bool() != Some(false)))
-    {
-        return Some("tool_calling");
-    }
-    if capabilities.tool_calling != Some(false) && capabilities.vision != Some(false) {
-        return None;
-    }
-    request
-        .instructions
-        .iter()
-        .map(|instruction| instruction.content.as_slice())
-        .chain(
-            request
-                .messages
-                .iter()
-                .map(|message| message.content.as_slice()),
-        )
-        .find_map(|content| unsupported_content(capabilities, content))
-        .or_else(|| unsupported_preserved_content(capabilities, body))
-}
-
-fn is_tool_choice_enabled(value: &Value) -> bool {
-    !value.is_null()
-        && value.as_str() != Some("none")
-        && value.get("type").and_then(Value::as_str) != Some("none")
-}
-
-// Some provider fields survive forwarding without becoming decoded content blocks.
-// Inspect protocol content and tool outputs, leaving tool arguments and text untouched.
-fn unsupported_preserved_content(
-    capabilities: ModelCapabilities,
-    body: &Value,
-) -> Option<&'static str> {
-    let mut pending: Vec<_> = ["messages", "input", "system"]
-        .iter()
-        .filter_map(|key| body.get(key))
-        .collect();
-    while let Some(value) = pending.pop() {
-        if let Some(items) = value.as_array() {
-            pending.extend(items);
-            continue;
-        }
-        let kind = value
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if capabilities.vision == Some(false)
-            && matches!(
-                kind,
-                "image" | "image_url" | "input_image" | "computer_screenshot"
-            )
-        {
-            return Some("vision");
-        }
-        if capabilities.tool_calling == Some(false)
-            && (matches!(
-                kind,
-                "additional_tools"
-                    | "tool_use"
-                    | "tool_result"
-                    | "mcp_list_tools"
-                    | "mcp_approval_request"
-                    | "mcp_approval_response"
-            ) || kind.ends_with("_call")
-                || kind.ends_with("_call_output")
-                || kind.ends_with("_tool_use")
-                || kind.ends_with("_tool_result"))
-        {
-            return Some("tool_calling");
-        }
-        pending.extend(value.get("content"));
-        if kind.ends_with("_call_output") {
-            pending.extend(value.get("output"));
-        }
-    }
-    None
-}
-
-/// Check decoded blocks, including images nested inside tool-result content.
-fn unsupported_content(
-    capabilities: ModelCapabilities,
-    content: &[ContentBlock],
-) -> Option<&'static str> {
-    content.iter().find_map(|block| match block {
-        ContentBlock::Image { .. } if capabilities.vision == Some(false) => Some("vision"),
-        ContentBlock::ToolCall(_) | ContentBlock::ToolResult(_)
-            if capabilities.tool_calling == Some(false) =>
-        {
-            Some("tool_calling")
-        }
-        ContentBlock::ToolResult(result) => unsupported_content(capabilities, &result.content),
-        _ => None,
-    })
+    switchyard_runner::request_fit::unsupported_capability(capabilities, request, body)
 }
 
 #[cfg(test)]
@@ -150,6 +35,76 @@ mod tests {
     use switchyard_translation::{WireFormat, decode_request, encode_request};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// The gate and the pool filter are one rule, and this is the test that says so.
+    ///
+    /// Every suite below checks behaviour. This one checks the property that makes the
+    /// behaviour trustworthy: whatever the ingress decides here is exactly what the runner
+    /// decides when it filters a target pool. If someone gives one of them a new case and not
+    /// the other, this fails even when both suites still pass.
+    #[test]
+    fn the_ingress_gate_and_the_runner_filter_are_the_same_rule() -> TestResult {
+        let cases = [
+            (
+                OpenAiChat,
+                json!({"messages": [{"role": "user", "content": "hello"}],
+                       "tools": [{"type": "function",
+                                  "function": {"name": "f", "parameters": {}}}]}),
+            ),
+            (
+                OpenAiChat,
+                json!({"messages": [{"role": "user", "content": "hello"}],
+                       "tool_choice": "none"}),
+            ),
+            (
+                OpenAiChat,
+                json!({"messages": [{"role": "user", "content": [
+                    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}]}]}),
+            ),
+            (
+                OpenAiResponses,
+                json!({"input": [{"role": "user", "content": [
+                    {"type": "input_video", "video_url": "https://example.test/c.mp4"}]}]}),
+            ),
+            (
+                AnthropicMessages,
+                json!({"messages": [{"role": "user", "content": "hello"}],
+                       "thinking": {"type": "enabled", "budget_tokens": 1024}}),
+            ),
+        ];
+        let declarations = [
+            ModelCapabilities::default(),
+            ModelCapabilities {
+                tool_calling: Some(false),
+                ..Default::default()
+            },
+            ModelCapabilities {
+                reasoning: Some(false),
+                ..Default::default()
+            },
+            ModelCapabilities {
+                video: Some(true),
+                ..Default::default()
+            },
+            ModelCapabilities {
+                tool_call_replay: Some(false),
+                ..Default::default()
+            },
+        ];
+        for (format, body) in cases {
+            let request = decode_request(format, &body)?;
+            for capabilities in declarations {
+                assert_eq!(
+                    unsupported_capability(capabilities, &request, &body),
+                    switchyard_runner::request_fit::unsupported_capability(
+                        capabilities, &request, &body
+                    ),
+                    "ingress and runner disagreed for {capabilities:?} on {body}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     // Decode each fixture so disabled, enabled, and unset cases use the same request.
     fn assert_requires_capability(
@@ -208,6 +163,59 @@ mod tests {
         let body = json!({"messages": [{"role": "user", "content": "hello"}], "tools": [], "functions": []});
         let request = decode_request(OpenAiChat, &body)?;
         assert_eq!(unsupported_capability(capabilities, &request, &body), None);
+        Ok(())
+    }
+
+    /// A control that explicitly says "no tool" is not a request for a tool.
+    ///
+    /// Every spelling below is a caller stating that no tool should be called, and all three
+    /// major wires let it be sent alongside real tool definitions. Treating the key's presence
+    /// as intent answered `true` here and refused a request that had just declined — measured
+    /// on the runner's copy of this rule, where `tool_choice`, `function_call` and
+    /// `parallel_tool_calls` were read for presence only.
+    #[test]
+    fn a_control_that_declines_tools_is_not_a_tool_request() -> TestResult {
+        let capabilities = ModelCapabilities {
+            tool_calling: Some(false),
+            ..Default::default()
+        };
+        for body in [
+            json!({"messages": [{"role": "user", "content": "hello"}], "tool_choice": "none"}),
+            json!({"messages": [{"role": "user", "content": "hello"}],
+                   "tool_choice": {"type": "none"}}),
+            json!({"messages": [{"role": "user", "content": "hello"}],
+                   "function_call": "none"}),
+            json!({"messages": [{"role": "user", "content": "hello"}],
+                   "parallel_tool_calls": false}),
+            json!({"input": "hello", "parallel_tool_calls": false}),
+        ] {
+            let format = if body.get("input").is_some() {
+                OpenAiResponses
+            } else {
+                OpenAiChat
+            };
+            let request = decode_request(format, &body)?;
+            assert_eq!(
+                unsupported_capability(capabilities, &request, &body),
+                None,
+                "declining tools must not be read as requesting them: {body}"
+            );
+        }
+        // The positive spelling still refuses.
+        for body in [
+            json!({"messages": [{"role": "user", "content": "hello"}], "tool_choice": "auto"}),
+            json!({"messages": [{"role": "user", "content": "hello"}],
+                   "parallel_tool_calls": true}),
+            json!({"messages": [{"role": "user", "content": "hello"}],
+                   "function_call": {"name": "f"}}),
+        ] {
+            let request = decode_request(OpenAiChat, &body)?;
+            assert_eq!(
+                unsupported_capability(capabilities, &request, &body),
+                Some("tool_calling"),
+                "{body}"
+            );
+        }
         Ok(())
     }
 

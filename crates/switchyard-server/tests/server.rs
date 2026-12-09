@@ -1058,8 +1058,8 @@ base_url = "{base_url}/buffered"
 forward_auth = {forward_auth}
 max_retries = 0
 [targets]
-first = {{ id = "{model}", llm_client = "mock" }}
-second = {{ id = "model/fallback", llm_client = "mock" }}
+first = {{ id = "{model}", llm_client = "mock", spend_tier = "free" }}
+second = {{ id = "model/fallback", llm_client = "mock", spend_tier = "free" }}
 [routes.response]
 id = "{ROUTE_MODEL}"
 {route}
@@ -1261,8 +1261,8 @@ format = "openai_chat"
 base_url = "{base_url}"
 max_retries = 0
 [targets]
-first = {{ id = "{model}", llm_client = "mock" }}
-second = {{ id = "model/fallback", llm_client = "mock" }}
+first = {{ id = "{model}", llm_client = "mock", spend_tier = "free" }}
+second = {{ id = "model/fallback", llm_client = "mock", spend_tier = "free" }}
 [routes.chat]
 id = "{ROUTE_MODEL}"
 {route}
@@ -1635,11 +1635,16 @@ failure_cooldown_ms = 0
 id = "{first}"
 llm_client = "mock"
 system_prompt = "weak answer prompt"
+# Declared free so the economic gate permits the failover leg. A target whose cost
+# is undeclared is `SpendTier::Unknown`, and `permits_dispatch` refuses that on a
+# later candidate: absence of a tariff is not a claim that a request is free.
+spend_tier = "free"
 
 [targets.second]
 id = "{second}"
 llm_client = "mock"
 system_prompt = "strong answer prompt"
+spend_tier = "free"
 
 [routes.random]
 id = "{ROUTE_MODEL}"
@@ -6642,8 +6647,8 @@ failure_cooldown_ms = 60000
 format = "openai_chat"
 base_url = "{base_url}"
 [targets]
-first = {{ id = "model/rate-limited", llm_client = "primary" }}
-second = {{ id = "model/fallback", llm_client = "secondary" }}
+first = {{ id = "model/rate-limited", llm_client = "primary", spend_tier = "free" }}
+second = {{ id = "model/fallback", llm_client = "secondary", spend_tier = "free" }}
 [routes.test]
 id = "{ROUTE_MODEL}"
 type = "random"

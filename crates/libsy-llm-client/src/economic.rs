@@ -907,8 +907,18 @@ pub fn authorize_terminal(
             })
             .map(|attempt| attempt.model.as_str())
             .collect();
+        // Only an established allowance counts. `quota_blocked` is deliberately absent: it is a
+        // live admission decision -- "the walk could not call this leg" -- and an inability to
+        // call a leg says nothing about whether its allowance is gone. `AllowanceOnly` is
+        // documented as firing when every member reports an allowance domain *exhausted* and on
+        // nothing else, so consulting a block here would satisfy the strictest policy with the
+        // one signal it exists to exclude, and `an_account_scoped_block_explains_a_skipped_leg`
+        // pins that.
+        //
+        // The block still explains an unattempted leg further down, where the question is
+        // coverage rather than exhaustion; that is a different branch and a different claim.
         declared_domains_exhausted(declared_domains, capable, |model| {
-            spent_here.contains(&model) || quota_blocked(model) || allowance_spent(model)
+            spent_here.contains(&model) || allowance_spent(model)
         })
     });
     if dispatchable.is_empty() {

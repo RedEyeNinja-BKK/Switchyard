@@ -37,7 +37,7 @@ use switchyard_protocol::{
 };
 use switchyard_translation::prepare_request_for_target;
 
-use crate::economic::{EconomicVerdict, SpendTier};
+use crate::economic::SpendTier;
 use crate::observation::{ModelCallObservation, RunObservation, RunObserver};
 use crate::{metrics, observability};
 

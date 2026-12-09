@@ -48,7 +48,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use reqwest::{HeaderMap, StatusCode, Url};
+use reqwest::header::HeaderMap;
+use reqwest::{StatusCode, Url};
 use serde_json::Value;
 use switchyard_protocol::ModelId;
 

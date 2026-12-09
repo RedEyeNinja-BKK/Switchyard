@@ -277,7 +277,6 @@ mod tests {
             top_n: None,
             max_doc_chars: None,
             max_query_chars: None,
-            task_type: None,
             task_prefix: None,
             max_input_tokens: None,
             voice: None,
@@ -287,7 +286,6 @@ mod tests {
             max_audio_bytes: None,
             max_image_bytes: None,
             max_session_audio_bytes: None,
-            budget: None,
             response_modalities: Some(vec!["AUDIO".to_string(), "TEXT".to_string()]),
             system_instruction: Some("You are a helpful assistant.".to_string()),
             thinking_budget: Some(1024),
@@ -396,10 +394,24 @@ mod tests {
 
     #[test]
     fn reserve_and_release_one_session_unit() {
-        let capability = live_capability();
-        let ticket = reserve_physical_call(&capability, 0).expect("no budget, no reservation");
+        let mut capability = live_capability();
+        // A capability with no targets has nothing to charge, and the surfaces refuse it
+        // rather than reserving against nothing. Give it one declared engine so this test
+        // exercises the no-budget path it is named for: a target that declares no budget
+        // yields an empty ticket and a release that is a no-op.
+        capability.targets = vec![CapabilityTarget {
+            client: capability.client.clone(),
+            format: capability.format,
+            url: capability.url.clone(),
+            model: capability.model.clone(),
+            api_key_env: capability.api_key_env.clone(),
+            timeout_seconds: capability.timeout_seconds,
+            budget: None,
+        }];
+        let primary = &capability.targets[0];
+        let ticket = reserve_physical_call(&capability, primary, 0, 0).expect("no budget, no reservation");
         assert!(ticket.is_none());
-        release_physical_call(&capability, &ticket);
+        release_physical_call(primary, &ticket);
     }
 
     #[test]

@@ -14,7 +14,9 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+// Aliased because this module also defines a `post` helper that issues one request; the
+// router's method constructor and that helper would otherwise share one name.
+use axum::routing::post as post_route;
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -59,8 +61,8 @@ impl Engine {
             }
         };
         let app = Router::new()
-            .route("/v1/embeddings", post(for_embeddings))
-            .route("/v1/rerank", post(for_rerank));
+            .route("/v1/embeddings", post_route(for_embeddings))
+            .route("/v1/rerank", post_route(for_rerank));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let root = format!("http://{}", listener.local_addr()?);
         let task = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -112,7 +114,7 @@ impl TruncatedEngine {
                 }
             }
         };
-        let app = Router::new().route("/v1/embeddings", post(handler));
+        let app = Router::new().route("/v1/embeddings", post_route(handler));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let root = format!("http://{}", listener.local_addr()?);
         let task = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -223,6 +225,7 @@ async fn an_embedding_request_is_served_and_the_public_id_never_reaches_the_engi
         body["model"], "engine-embed-model",
         "the engine's own model name is what the response carries"
     );
+    Ok(())
 }
 
 #[tokio::test]
@@ -246,6 +249,7 @@ async fn an_embedding_batch_over_the_declared_limit_is_refused_before_dispatch()
         message.contains("at most 4"),
         "the refusal must name the declared limit, got: {message}"
     );
+    Ok(())
 }
 
 #[tokio::test]
@@ -266,6 +270,7 @@ async fn an_unknown_capability_names_what_does_exist() -> TestResult {
         message.contains("test-embed") && message.contains("test-rerank"),
         "an unknown id must be told the real set, got: {message}"
     );
+    Ok(())
 }
 
 #[tokio::test]
@@ -286,6 +291,7 @@ async fn an_embedding_id_is_refused_by_the_rerank_surface() -> TestResult {
         message.contains("does not serve reranking"),
         "the refusal must name the surface mismatch, got: {message}"
     );
+    Ok(())
 }
 
 #[tokio::test]
@@ -319,6 +325,7 @@ async fn a_rerank_request_carries_the_caller_top_n_and_engine_model() -> TestRes
         body["model"], "engine-rerank-model",
         "the engine's own model id is forwarded, never the public capability id"
     );
+    Ok(())
 }
 
 #[tokio::test]
@@ -346,6 +353,7 @@ async fn a_rerank_top_n_above_the_declared_contract_is_refused() -> TestResult {
         message.contains("exceeds capability test-rerank top_n 2"),
         "the refusal must name the declared top_n, got: {message}"
     );
+    Ok(())
 }
 
 #[tokio::test]
@@ -411,6 +419,7 @@ top_n = 2
 
     assert_eq!(status, StatusCode::OK, "the candidate must have answered: {body}");
     assert_eq!(body["model"], "fallback-model");
+    Ok(())
 }
 
 #[tokio::test]
@@ -482,6 +491,7 @@ max_candidates = 4
         "the caller's complaint must come back as-is: {body}"
     );
     assert_eq!(body["error"]["message"], "malformed request");
+    Ok(())
 }
 
 #[tokio::test]
@@ -924,6 +934,7 @@ async fn a_daily_budget_of_one_refuses_the_second_call_without_dispatching_it() 
         kind, "daily_allowance_exhausted",
         "the refusal must name the exhausted daily allowance, got: {kind}"
     );
+    Ok(())
 }
 
 /// A minute window refuses before dispatch and carries a `retry-after` a caller can act on.

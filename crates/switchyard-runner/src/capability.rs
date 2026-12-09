@@ -990,7 +990,12 @@ pub(crate) fn validate_sections(
             (
                 "max_session_audio_bytes",
                 capability.max_session_audio_bytes.is_some(),
-                client.format == CapabilityFormat::GoogleMusic,
+                // Both streaming wires account the audio they deliver, so both can enforce
+                // this ceiling: a music session, and a Live session with an AUDIO modality.
+                matches!(
+                    client.format,
+                    CapabilityFormat::GoogleMusic | CapabilityFormat::GoogleLive
+                ),
             ),
             (
                 "max_image_bytes",
@@ -2635,9 +2640,11 @@ daily_request_limit = 1000
                 "model = \"gemini-embedding-001\"",
                 "model = \"lyria-realtime-exp\"",
             )
+            // `GOOGLE_CLIENT` carries no `timeout_seconds`, so replacing that token was a
+            // silent no-op; a music client must actually declare it.
             .replace(
-                "timeout_seconds",
-                "timeout_seconds = 300\n# timeout_seconds",
+                "api_key_env = \"SWITCHYARD_GEMINI_API_KEY\"",
+                "api_key_env = \"SWITCHYARD_GEMINI_API_KEY\"\ntimeout_seconds = 300",
             );
         let base = format!(
             "{client}\n[capabilities.music]\nid = \"music\"\ntarget = \"gemini\"\n\

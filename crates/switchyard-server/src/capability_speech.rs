@@ -345,7 +345,10 @@ mod tests {
         assert_eq!(out.sample_rate, 24_000);
         assert_eq!(out.channels, 1);
         // Duration is order-independent, which is exactly why it is not sufficient evidence.
-        assert!((out.seconds(back.len()) - 0.0000417).abs() < 1e-6);
+        // Four bytes of mono 16-bit PCM is two frames, not one: deriving the expected value
+        // from the frame size keeps this assertion from silently encoding a wrong constant.
+        let expected = 2.0 / 24_000.0;
+        assert!((out.seconds(back.len()) - expected).abs() < 1e-9);
     }
 
     #[test]

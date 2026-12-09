@@ -476,12 +476,16 @@ pub(crate) fn verified_audio_output(
         // signature, a missing or short `fmt `, a non-PCM subformat, a data chunk that is not a
         // whole number of frames, and an empty data chunk.
         let (samples, inner) = pcm_from_wav(pcm)?;
-        let mime = if want_container {
-            "audio/wav"
+        // A container was asked for, so the reply has to BE a container. Returning the
+        // parsed samples under an `audio/wav` label would serve headerless PCM that every
+        // decoder reads as a broken file, and the label would be the only thing claiming
+        // otherwise. Re-emit from the parsed samples so the header describes these bytes.
+        let (bytes, mime) = if want_container {
+            (wav_from_pcm(&samples, inner), "audio/wav")
         } else {
-            "audio/pcm;codec=pcm_s16le"
+            (samples, "audio/pcm;codec=pcm_s16le")
         };
-        (samples, inner, mime)
+        (bytes, inner, mime)
     } else {
         if pcm.is_empty() {
             return Err("audio part carries no samples".to_string());

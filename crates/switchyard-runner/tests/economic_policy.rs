@@ -477,6 +477,12 @@ fn terminal_config(
 id = "vendor/terminal-model"
 llm_client = "primary"
 spend_tier = "paid"
+# Its own budget identity. The daily ledger is keyed by (quota group, counter model), and
+# `quota_scope` defaults to account, so a paid leg left on the free leg's group would inherit
+# the free leg's account-wide counter: the escalation gate would spend that counter, authorize
+# this leg, and then dispatch would refuse it on the same spent counter. A paid provider grants
+# no daily request allowance at all, so it must not be joined to a free tier's budget.
+quota_group = "terminal"
 "#
     };
     format!(

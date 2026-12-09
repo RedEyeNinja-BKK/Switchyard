@@ -47,6 +47,14 @@ pub struct TargetCapabilities {
     pub supports_code_execution: Option<bool>,
     pub supports_safety_settings: Option<bool>,
     pub openai_compatible: Option<bool>,
+    /// The documented stand-in a wire accepts in place of a provider tool-call signature.
+    ///
+    /// Set only for a wire that validates continuation state on a replayed function call.
+    /// Google's OpenAI-compatibility surface is the case this exists for: it refuses a
+    /// replayed call carrying no `thought_signature`, and documents a literal placeholder it
+    /// accepts for a call the wire did not itself issue. A wire that asks for no
+    /// continuation state leaves this `None`, and no provider-private state is forwarded.
+    pub tool_signature_placeholder: Option<String>,
 }
 
 /// End-to-end policy applied by request, response, and stream translation.

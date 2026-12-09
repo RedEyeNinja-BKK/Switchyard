@@ -90,6 +90,29 @@ impl RuntimeModels {
         self
     }
 
+    /// Returns the same groups with every member that `admit` refuses removed.
+    ///
+    /// A group left empty is a group nothing in this deployment can serve for this request,
+    /// and keeping it empty is the honest outcome: the walk then reports that it had no
+    /// candidate, which is true, rather than offering a target already known to be unable to
+    /// accept the request.
+    ///
+    /// This is a *narrowing* of an existing run, not a restriction on what a caller may name:
+    /// it is applied per request, to one request's own view, and never persisted. Provider
+    /// identities and the subagent groups are carried through untouched, because the question
+    /// here is which candidate may receive THIS request, not which model names exist.
+    pub fn retaining_targets(mut self, admit: impl Fn(&ModelId) -> bool) -> Self {
+        for models in self.by_category.values_mut() {
+            models.retain(|model| admit(model));
+        }
+        if let Some(subagent) = self.subagent.as_mut() {
+            for models in subagent.values_mut() {
+                models.retain(|model| admit(model));
+            }
+        }
+        self
+    }
+
     fn check_targets(&self, targets: &[ModelId]) -> Result<()> {
         if !self.has_target_restriction {
             return Ok(());
@@ -988,6 +1011,7 @@ mod tests {
             id: "call".into(),
             name: "bash".into(),
             arguments: serde_json::json!({}),
+            provider_state: None,
         })];
         answer.outputs.push(tool);
         assert!(!AnswerSummary::of(&answer).final_reply);

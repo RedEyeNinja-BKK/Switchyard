@@ -498,6 +498,7 @@ mod tests {
                     id: "next".into(),
                     name: "bash".into(),
                     arguments: serde_json::json!({"command": "echo Bearer abcdefghijklmnop"}),
+                    provider_state: None,
                 })],
                 url_citations: Vec::new(),
                 stop_reason: None,

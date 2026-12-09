@@ -7,15 +7,42 @@ use std::sync::LazyLock;
 
 use serde_json::Value;
 use switchyard_protocol::{AggLlmResponse, LlmRequest, ProviderExtensions};
-use switchyard_translation::{Result, TranslationEngine, TranslationPolicy, WireFormat};
+use switchyard_translation::{
+    Result, TargetCapabilities, TranslationEngine, TranslationPolicy, WireFormat,
+};
 
 use crate::metrics;
 
 static ENGINE: LazyLock<TranslationEngine> = LazyLock::new(TranslationEngine::default);
 static POLICY: LazyLock<TranslationPolicy> = LazyLock::new(TranslationPolicy::default);
 
+/// The translation policy one backend declares.
+///
+/// Assembled here rather than at each encode site because these are per-wire properties of a
+/// backend: a decode or encode path that assumed the default would silently drop the
+/// continuation state the wire requires, and the resulting refusal would read as a provider
+/// fault rather than as a missing declaration.
+pub fn policy_for(tool_signature_placeholder: Option<&str>) -> TranslationPolicy {
+    TranslationPolicy {
+        target_capabilities: TargetCapabilities {
+            tool_signature_placeholder: tool_signature_placeholder.map(str::to_owned),
+            ..TargetCapabilities::default()
+        },
+        ..TranslationPolicy::default()
+    }
+}
+
 pub fn encode_request(request: &LlmRequest, format: WireFormat) -> Result<Value> {
-    let encoded = ENGINE.encode_request(format, request, &POLICY)?;
+    encode_request_with_policy(request, format, &POLICY)
+}
+
+/// Encodes a request under a backend's own declaration.
+pub fn encode_request_with_policy(
+    request: &LlmRequest,
+    format: WireFormat,
+    policy: &TranslationPolicy,
+) -> Result<Value> {
+    let encoded = ENGINE.encode_request(format, request, policy)?;
     metrics::record_translation_diagnostics(&encoded.diagnostics, "request_encode", format);
     Ok(encoded.body)
 }

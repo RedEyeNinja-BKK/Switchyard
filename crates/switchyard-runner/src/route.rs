@@ -8,6 +8,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use libsy::{Algorithm, LibsyError, RoutingOutcome, RuntimeModels};
+use serde::Deserialize;
 use serde_json::Value;
 use switchyard_llm_client::{
     AuxiliaryOperation, ClientRouter, DailyRequestAllowance, RunObserver, TerminalPolicy,
@@ -21,13 +22,22 @@ use thiserror::Error;
 use crate::DecisionTarget;
 use crate::config::EligibleLanes;
 use crate::eligibility::{EligibilityPolicy, has_target_requirements};
+use crate::request_fit;
 
-/// Capabilities declared for one route.
+/// Capabilities declared for one route or one target.
 ///
 /// `GET /v1/models` includes `context_window`, `tool_calling`, and `vision` in each
 /// standard `data` entry, using `null` for unset values. It omits `reasoning`.
 /// The server rejects tool inputs, reasoning controls, or images when the
 /// corresponding declaration is explicitly `false` for the selected route.
+///
+/// The same struct describes a **target**, and that is deliberate. A route is a promise
+/// about the set of targets behind it; a target is a fact about one endpoint. A pool whose
+/// members disagree about modality (a free pool carrying both text-only and vision models)
+/// cannot be described by the route-level flags alone, because the route flag is the OR over
+/// its pool — it admits an image and then dispatches it to a member that cannot read one.
+/// Carrying the target-level declaration in the same shape is what lets the candidate filter
+/// and the `/v1/models` projection read one vocabulary.
 #[derive(Clone, Copy, Default)]
 pub struct ModelCapabilities {
     pub context_window: Option<u32>,
@@ -36,6 +46,102 @@ pub struct ModelCapabilities {
     pub reasoning: Option<bool>,
     /// Whether the routed model accepts image input, as declared in config.
     pub vision: Option<bool>,
+    /// Whether the routed model accepts video input, as declared in config.
+    ///
+    /// Deliberately separate from `vision`: an image-capable target need not be
+    /// video-capable, and the providers that serve the two are not the same. Absent means
+    /// "cannot accept video", which is the one modality where absence is a refusal rather
+    /// than a permission.
+    pub video: Option<bool>,
+    /// Which video carriers the model accepts, when video is declared.
+    ///
+    /// Only meaningful alongside `video = Some(true)`; a target declaring video must state
+    /// its carriers, because "can read video" without saying which carrier leaves the same
+    /// ambiguity the boolean has. Absent on a video-capable target means both carriers,
+    /// matching the image rule for deployments that predate the distinction.
+    pub video_carrier: Option<MediaCarrier>,
+    /// Which image carriers the model accepts, when vision is declared.
+    ///
+    /// Absent means both, because a deployment that predates carriers declares images and
+    /// means both.
+    pub image_carrier: Option<MediaCarrier>,
+    /// Whether this endpoint can accept a request that replays an earlier tool call.
+    ///
+    /// A wire fact, not a route promise, and narrower than `tool_calling`: a surface can
+    /// accept tool definitions and still be unable to continue a transaction. `false` skips
+    /// the target for a request carrying tool lineage; absence states nothing and admits it.
+    pub tool_call_replay: Option<bool>,
+}
+
+/// The two ways media reaches a provider, which are not the same capability.
+///
+/// A data URL and an `https://` URL are served by different provider paths: one is fetched
+/// by the provider from this deployment's request, the other by the provider on its own.
+/// A target that reads inline bytes may be unable to fetch a remote URL at all, so a single
+/// boolean would promise a carrier the endpoint does not have.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaCarrier {
+    /// Inline bytes in the request: a `data:` URL or base64 payload.
+    Inline,
+    /// The provider fetches the media itself from a URL.
+    Remote,
+    /// Both carriers are served.
+    #[default]
+    Both,
+}
+
+impl MediaCarrier {
+    /// The carrier a request is checked against when the config states none.
+    ///
+    /// A route or target that predates carriers declared a medium and meant both, so the
+    /// default must be the permissive end rather than an empty set.
+    pub const DEFAULT: Self = Self::Both;
+
+    /// Whether this carrier set admits a request carrying `remote` media.
+    pub const fn admits_remote(self) -> bool {
+        matches!(self, Self::Remote | Self::Both)
+    }
+
+    /// Whether this carrier set admits a request carrying inline media.
+    pub const fn admits_inline(self) -> bool {
+        matches!(self, Self::Inline | Self::Both)
+    }
+
+    /// The individual carriers this set covers, so a caller can require each one.
+    pub const fn carriers(self) -> &'static [Self] {
+        match self {
+            Self::Inline => &[Self::Inline],
+            Self::Remote => &[Self::Remote],
+            Self::Both => &[Self::Inline, Self::Remote],
+        }
+    }
+
+    /// Whether this carrier set covers `carrier`.
+    ///
+    /// Distinct from equality on purpose: asking whether a set *includes* a carrier is the
+    /// question a route's promise asks of its targets, and `Both` is the only set that
+    /// includes `Both`.
+    pub const fn includes(self, carrier: Self) -> bool {
+        match carrier {
+            Self::Both => matches!(self, Self::Both),
+            Self::Inline => self.admits_inline(),
+            Self::Remote => self.admits_remote(),
+        }
+    }
+
+    /// The carriers covered by either set.
+    ///
+    /// This is the union a composite needs: it can serve a request only through one of its
+    /// children, so what it can promise is what the children between them accept. `Inline`
+    /// and `Remote` together are `Both`, and `Both` absorbs the other two.
+    pub const fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Both, _) | (_, Self::Both) => Self::Both,
+            (Self::Inline, Self::Remote) | (Self::Remote, Self::Inline) => Self::Both,
+            (carrier, _) => carrier,
+        }
+    }
 }
 
 /// Caller credential family required by a forwarded-auth route.
@@ -208,6 +314,14 @@ pub struct Route {
     /// path produces more than one domain today; this note is the record of that rather than a
     /// claim to the contrary.
     domains: Vec<Vec<ModelId>>,
+    /// What each target of this route declares it can accept.
+    ///
+    /// The route's own `capabilities` is the promise its pool makes; this is the fact about
+    /// each member. A mixed pool (a free lane holding both text-only and vision models) is
+    /// admitted by the route flag and must still not receive an image on the text-only member,
+    /// which is why the candidate list is narrowed per request from these declarations rather
+    /// than from the route's.
+    target_capabilities: Arc<HashMap<ModelId, ModelCapabilities>>,
 }
 
 /// The selected model and untouched response produced by a route execution.
@@ -269,7 +383,19 @@ impl Route {
             terminal: None,
             allowances: Arc::new(HashMap::new()),
             domains: Vec::new(),
+            // Empty until configuration supplies per-target declarations, which reads as
+            // "nothing was declared" and narrows nothing.
+            target_capabilities: Arc::new(HashMap::new()),
         }
+    }
+
+    /// Attaches the per-target capability declarations the candidate filter reads.
+    pub(crate) fn with_target_capabilities(
+        mut self,
+        capabilities: HashMap<ModelId, ModelCapabilities>,
+    ) -> Self {
+        self.target_capabilities = Arc::new(capabilities);
+        self
     }
 
     /// Attaches a separately authorized terminal tier.
@@ -502,6 +628,24 @@ impl Route {
         request: Request,
         observer: Option<RunObserver>,
     ) -> Result<RunOutput, RunnerError> {
+        // The per-target gate. The route's own declaration decides whether this request may be
+        // served at all (the server checks that at ingress); this decides which members of the
+        // pool may receive it. A member that declared itself unable to accept the request is
+        // not a candidate, and skipping it is a routing fact rather than a failure: the walk
+        // continues to a member that can, and reports no candidate only when none can.
+        //
+        // A target with no declaration is retained. Absence states nothing, which permits a
+        // text request — and `unsupported_capability` still refuses video and audio for it,
+        // because those are the media where silence is not permission.
+        let admit = |model: &ModelId| match self.target_capabilities.get(model) {
+            Some(capabilities) => request_fit::unsupported_capability(
+                *capabilities,
+                &request.llm_request,
+                request.raw_request.as_ref().unwrap_or(&Value::Null),
+            )
+            .is_none(),
+            None => true,
+        };
         let lane = self.select_lane(&request)?;
         // The caller-owned buffer: it survives the failed walk, which is the only reason the
         // terminal question can be asked at all.
@@ -510,7 +654,7 @@ impl Route {
             Arc::clone(&lane.algorithm),
             lane.clients.clone(),
             request.clone(),
-            Arc::clone(&lane.models),
+            Arc::new((*lane.models).clone().retaining_targets(admit)),
             observer.clone(),
             &mut trace,
         )
@@ -559,11 +703,14 @@ impl Route {
                 "primary pool proven unable to serve; entering terminal tier"
             );
             let mut tier_trace = switchyard_llm_client::AttemptTrace::default();
+            // A terminal tier is judged by the same per-target gate as the primary pool: a
+            // member that cannot accept this request is not a candidate here either, so an
+            // escalation cannot smuggle in a target the pool above correctly refused.
             let attempt = switchyard_llm_client::run_with_trace(
                 Arc::clone(&tier.algorithm),
                 tier.clients.clone(),
                 request.clone(),
-                Arc::clone(&tier.models),
+                Arc::new((*tier.models).clone().retaining_targets(admit)),
                 observer.clone(),
                 &mut tier_trace,
             )

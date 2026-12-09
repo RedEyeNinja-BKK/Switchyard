@@ -638,6 +638,7 @@ fn decode_responses_input(
                             id,
                             name,
                             arguments: decode_tool_arguments(item),
+                            provider_state: None,
                         });
                     }
                     kind @ (Some("function_call_output") | Some("custom_tool_call_output")) => {
@@ -725,6 +726,7 @@ fn decode_responses_input(
                             id,
                             name,
                             arguments: json!({crate::codex_custom_tools::INPUT_ARGUMENT: input}),
+                            provider_state: None,
                         });
                     }
                     None => {
@@ -1837,6 +1839,7 @@ fn decode_responses_output_item(
                     .unwrap_or_default()
                     .to_string(),
                 arguments: decode_tool_arguments(item),
+                provider_state: None,
             })],
             stop_reason: Some(StopReason::ToolUse),
         })),
@@ -1858,6 +1861,7 @@ fn decode_responses_output_item(
                     crate::codex_custom_tools::INPUT_ARGUMENT:
                         item.get("input").and_then(Value::as_str).unwrap_or_default()
                 }),
+                provider_state: None,
             })],
             stop_reason: Some(StopReason::ToolUse),
         })),

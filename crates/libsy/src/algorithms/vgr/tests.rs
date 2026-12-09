@@ -25,6 +25,7 @@ pub(super) fn call(id: &str) -> Message {
             id: id.into(),
             name: "bash".into(),
             arguments: serde_json::json!({"command": "ls"}),
+            provider_state: None,
         })],
     )
 }

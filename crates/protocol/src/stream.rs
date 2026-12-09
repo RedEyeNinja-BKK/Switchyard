@@ -474,6 +474,7 @@ impl ResponseAccumulator {
                 id: call.id.unwrap_or_default(),
                 name: call.name.unwrap_or_default(),
                 arguments: parse_tool_arguments(&call.arguments),
+                provider_state: None,
             }));
         }
         AggLlmResponse {
@@ -691,6 +692,7 @@ mod tests {
                 id: "call_1".to_string(),
                 name: "lookup".to_string(),
                 arguments: json!({"q": "rust"}),
+                provider_state: None,
             })]
         );
     }

@@ -347,8 +347,12 @@ impl TranslatingLlmClient {
             return Err(LlmClientError::TemporarilyUnavailable);
         }
 
-        let mut body = observed_translation::encode_request(&llm_request, wire_format)
-            .map_err(|error| LlmClientError::RequestEncoding(error.to_string()))?;
+        // The policy is per backend: whether this wire validates continuation state on a
+        // replayed call is a property of the wire, not of the request.
+        let policy = observed_translation::policy_for(backend.tool_signature_placeholder());
+        let mut body =
+            observed_translation::encode_request_with_policy(&llm_request, wire_format, &policy)
+                .map_err(|error| LlmClientError::RequestEncoding(error.to_string()))?;
         // `encode_request` round-trips a preserved same-format body verbatim,
         // which keeps the caller's original `model`. Set the provider model explicitly.
         let provider_model_id = self.provider_model(target_name);

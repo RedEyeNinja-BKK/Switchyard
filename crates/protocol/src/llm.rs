@@ -220,6 +220,30 @@ pub struct ToolCall {
     pub name: String,
     /// Parsed tool arguments.
     pub arguments: Value,
+    /// Opaque continuation state the issuing provider requires when this call is replayed.
+    ///
+    /// Google's OpenAI-compatibility surface returns its `thought_signature` here, inside
+    /// `tool_calls[].extra_content`, and answers HTTP 400 `INVALID_ARGUMENT` when a replayed
+    /// `functionCall` arrives without it. The value is provider-private and is never
+    /// interpreted: it is carried verbatim from the response that issued it back to the wire
+    /// that asked for it, and dropped for any other wire.
+    ///
+    /// Absent or `null` means the issuer supplied none, which is a fact about that call and
+    /// not an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_state: Option<Value>,
+}
+
+impl ToolCall {
+    /// A call carrying no provider continuation state.
+    pub fn new(id: String, name: String, arguments: Value) -> Self {
+        Self {
+            id,
+            name,
+            arguments,
+            provider_state: None,
+        }
+    }
 }
 
 /// Normalized tool result message content.
@@ -762,6 +786,7 @@ mod tests {
             id: "call-1".to_string(),
             name: "lookup".to_string(),
             arguments: json!({"query": "rust"}),
+            provider_state: None,
         });
         assert_eq!(
             serde_json::to_value(tool_call)?,

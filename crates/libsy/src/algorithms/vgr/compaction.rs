@@ -279,6 +279,7 @@ mod tests {
                 id: id.into(),
                 name: "bash".into(),
                 arguments: serde_json::json!({ "command": command }),
+                provider_state: None,
             })],
         )
     }
@@ -449,6 +450,7 @@ mod tests {
                         id: id.into(),
                         name: format!("tool_{id}"),
                         arguments: serde_json::json!({}),
+                        provider_state: None,
                     })
                 })
                 .collect(),

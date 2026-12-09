@@ -29,6 +29,12 @@ mod eligibility;
 #[cfg(not(target_os = "wasi"))]
 mod failure;
 mod provider_key_redactor;
+// Request fit: whether declared capabilities can serve a request. Public because two very
+// different callers need one interpretation of it - HTTP ingress before dispatch, and the
+// candidate filter before a target is ranked - so "vision", "tools" and preserved provider
+// fields mean exactly the same thing in both places.
+#[cfg(not(target_os = "wasi"))]
+pub mod request_fit;
 #[cfg(not(target_os = "wasi"))]
 mod route;
 #[cfg(not(target_os = "wasi"))]
@@ -54,7 +60,7 @@ pub use libsy::{RoutingOutcome, RuntimeModels};
 pub use provider_key_redactor::ProviderKeyRedactor;
 #[cfg(not(target_os = "wasi"))]
 pub use route::{
-    AuxiliaryTarget, CallerAuthKind, ModelCapabilities, Route, RunOutput, RunnerError,
+    AuxiliaryTarget, CallerAuthKind, MediaCarrier, ModelCapabilities, Route, RunOutput, RunnerError,
 };
 #[cfg(not(target_os = "wasi"))]
 pub use runner::{DecisionDescription, DecisionTarget, ModelInfo, Runner};

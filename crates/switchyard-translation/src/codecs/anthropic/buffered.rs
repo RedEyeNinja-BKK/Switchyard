@@ -797,6 +797,7 @@ fn decode_anthropic_content_block(
                 .unwrap_or_default()
                 .to_string(),
             arguments: block.get("input").cloned().unwrap_or_else(|| json!({})),
+            provider_state: None,
         })],
         Some("tool_result") => vec![ContentBlock::ToolResult(ToolResult {
             tool_call_id: block

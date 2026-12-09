@@ -29,7 +29,7 @@ use crate::algorithm_factory::AlgorithmAndModels;
 use crate::decision_executor;
 use crate::decision_transport;
 use crate::eligibility::{EligibilityPolicy, validate_labels};
-use crate::route::ExecutionLane;
+use crate::route::{ExecutionLane, MediaCarrier};
 use crate::runner::ModelPropertiesProbe;
 use crate::{
     AlgorithmFactory, AlgorithmSpec, AuxiliaryTarget, CallerAuthKind, DecisionTarget,
@@ -312,6 +312,20 @@ pub(crate) struct RouteConfig {
     tool_calling: Option<bool>,
     reasoning: Option<bool>,
     vision: Option<bool>,
+    /// Whether the route promises video input.
+    ///
+    /// The route flag is the promise its pool makes; a target's flag is the fact about one
+    /// endpoint. Kept beside `vision` rather than folded into it because the two modalities
+    /// are answered by different provider paths and a pool may span one without the other.
+    video: Option<bool>,
+    /// The carriers this route promises for video, when it promises video at all.
+    ///
+    /// Stated on a route only as a narrowing: the effective promise is the union of the
+    /// member targets' carriers, so a route cannot advertise a carrier nothing below it
+    /// serves.
+    video_carrier: Option<MediaCarrier>,
+    /// The carriers this route promises for images, when it promises vision at all.
+    image_carrier: Option<MediaCarrier>,
     algorithm: AlgorithmSpec,
     infra: Option<libsy::InfraPolicy>,
     eligibility: Option<TargetEligibilityConfig>,
@@ -630,6 +644,9 @@ impl<'de> Deserialize<'de> for RouteConfig {
         let tool_calling = take_optional(&mut table, "tool_calling")?;
         let reasoning = take_optional(&mut table, "reasoning")?;
         let vision = take_optional(&mut table, "vision")?;
+        let video = take_optional(&mut table, "video")?;
+        let video_carrier = take_optional(&mut table, "video_carrier")?;
+        let image_carrier = take_optional(&mut table, "image_carrier")?;
         let infra = take_optional(&mut table, "infra")?;
         let eligibility = take_optional(&mut table, "eligibility")?;
         // Removed *before* the algorithm sees the table: `AlgorithmSpec` is a flattened,
@@ -648,6 +665,9 @@ impl<'de> Deserialize<'de> for RouteConfig {
             tool_calling,
             reasoning,
             vision,
+            video,
+            video_carrier,
+            image_carrier,
             algorithm,
             infra,
             eligibility,
@@ -686,11 +706,41 @@ impl RouteConfig {
             tool_calling: self.tool_calling,
             reasoning: self.reasoning,
             vision: self.vision,
+            video: self.video,
+            // A stated carrier is meaningful only where the medium is promised: a carrier
+            // without the modality would read as configured and promise nothing. Where the
+            // modality IS promised and no carrier is stated, the promise is both, matching
+            // the rule for every deployment written before carriers existed.
+            video_carrier: (self.video == Some(true))
+                .then(|| self.video_carrier.unwrap_or(MediaCarrier::DEFAULT)),
+            image_carrier: (self.vision == Some(true))
+                .then(|| self.image_carrier.unwrap_or(MediaCarrier::DEFAULT)),
+            // No route declaration feeds this: continuation state is a wire fact about a
+            // target, so a route states nothing and each candidate is judged on its own.
+            tool_call_replay: None,
         }
     }
 
     fn routing_target_names(&self) -> Vec<&str> {
         self.algorithm.routing_target_names()
+    }
+
+    /// Every target this route can call, as (declared name, capabilities).
+    ///
+    /// Routing targets and eligibility alternatives both count: an alternative is dispatched
+    /// to like any other member, so leaving it out would let a request reach a target the
+    /// filter never judged.
+    fn target_capabilities<'a>(
+        &'a self,
+        targets: &'a BTreeMap<String, TargetConfig>,
+    ) -> impl Iterator<Item = (&'a str, ModelCapabilities)> + 'a {
+        self.callable_target_names()
+            .into_iter()
+            .filter_map(move |name| {
+                targets
+                    .get(name)
+                    .map(|target| (name, target.capabilities()))
+            })
     }
 
     fn callable_target_names(&self) -> Vec<&str> {
@@ -1230,8 +1280,17 @@ impl DeploymentConfig {
                 .into_iter()
                 .filter_map(|name| self.decision_target(name))
                 .collect();
+            // The per-target declarations the candidate filter reads. Keyed by the target
+            // NAME, which is the routing key the walk iterates — `target.id` is the provider
+            // model and would key every lookup to nothing. A target that declared nothing is
+            // simply absent, which narrows nothing.
+            let target_capabilities = config
+                .target_capabilities(&self.targets)
+                .map(|(name, declared)| (ModelId::from(name), declared))
+                .collect();
             let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets)
-                .with_infra(config.infra.clone());
+                .with_infra(config.infra.clone())
+                .with_target_capabilities(target_capabilities);
             // A policy with no leg to govern reads as a guarantee it cannot provide: the
             // operator sees "availability" and believes a boundary is enforced, while the route
             // has nowhere to cross to. Refused before the declaration is read, so the two can
@@ -2893,6 +2952,17 @@ struct LlmClientConfig {
     /// Default day boundary for this client's budgets; a target may override.
     #[serde(default)]
     quota_reset: Option<QuotaResetConfig>,
+    /// The documented stand-in this wire accepts for a replayed tool call's signature.
+    ///
+    /// Set only where the provider validates continuation state on a replayed function call
+    /// and documents a literal substitute. Google's OpenAI-compatibility surface returns its
+    /// `thought_signature` in `tool_calls[].extra_content` and refuses a replay without it;
+    /// declaring this makes Switchyard able to continue a multi-turn tool conversation there.
+    ///
+    /// A client that omits it sends no continuation state, so targets on it must keep
+    /// `tool_call_replay` off — a `true` there would promise a replay the wire cannot send.
+    #[serde(default)]
+    tool_signature_placeholder: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3012,6 +3082,52 @@ struct TargetConfig {
     labels: BTreeSet<String>,
     id: ModelId,
     llm_client: String,
+    /// Whether this endpoint accepts image input.
+    ///
+    /// Per **target**, not per route, and that distinction is load-bearing. A route's flag is
+    /// the promise its pool makes; a target's flag is the fact about one endpoint. A mixed
+    /// pool (a free lane holding both text-only and vision models) is admitted by the route
+    /// flag and must still not receive an image on the text-only member, so the candidate
+    /// filter reads this declaration rather than the route's.
+    ///
+    /// Absent is *characterised as unknown*, which permits a text request and refuses media:
+    /// a target that never stated it reads images is not one to send an image to.
+    #[serde(default)]
+    vision: Option<bool>,
+    /// Whether this endpoint accepts tool definitions and calls.
+    ///
+    /// Declared per target as well as per route, and for the same reason as the media flags:
+    /// a pool can mix a tool-calling model with one that has none, and the route's flag is
+    /// the OR over its members. Absent states nothing, which permits a target that never
+    /// declared it — the historical reading, and the one every target written before this
+    /// field relies on.
+    #[serde(default)]
+    tool_calling: Option<bool>,
+    /// Whether this endpoint accepts video input.
+    ///
+    /// Absent is a REFUSAL, unlike every other modality here. Video is the one medium where
+    /// silence must not be read as permission: no target carried video before the field
+    /// existed, so an undeclared target is one that has not been shown to read it.
+    #[serde(default)]
+    video: Option<bool>,
+    /// Which carriers this endpoint accepts video through, when `video = true`.
+    ///
+    /// Absent on a video-capable target means both, which is what a deployment written
+    /// before carriers existed intends.
+    #[serde(default)]
+    video_carrier: Option<MediaCarrier>,
+    /// Which carriers this endpoint accepts images through, when `vision = true`.
+    #[serde(default)]
+    image_carrier: Option<MediaCarrier>,
+    /// Whether this endpoint can accept a request that REPLAYS an earlier tool call.
+    ///
+    /// A wire fact, not a route promise. Google's OpenAI-compatibility surface requires a
+    /// provider-issued signature on a replayed call; the *client* declaring the documented
+    /// placeholder changes that answer, so a target on that client may then state `true`.
+    /// `false` skips the target for any request carrying tool lineage, while its
+    /// definitional call stays eligible because offering tools needs no signature.
+    #[serde(default)]
+    tool_call_replay: Option<bool>,
     #[serde(default)]
     extra_body: BTreeMap<String, Value>,
     /// Top-level request fields dropped from the outbound body before `extra_body` is merged.
@@ -3085,6 +3201,31 @@ struct TargetConfig {
     /// Environment variable holding the decision backend's credential.
     #[serde(default)]
     decision_api_key_env: Option<String>,
+}
+
+impl TargetConfig {
+    /// What this one endpoint declares it can accept.
+    ///
+    /// A fact about a target, not a promise about a pool. Kept beside `RouteConfig`'s own
+    /// answering method so the two vocabularies cannot drift: a request is admitted by the
+    /// route's promise and then dispatched only to a member whose own declaration admits it.
+    ///
+    /// `context_window` and `reasoning` are route-level promises and are never taken from a
+    /// target, so they stay `None` here rather than inheriting a neighbouring target's value.
+    fn capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities {
+            context_window: None,
+            tool_calling: self.tool_calling,
+            reasoning: None,
+            vision: self.vision,
+            video: self.video,
+            video_carrier: (self.video == Some(true))
+                .then(|| self.video_carrier.unwrap_or(MediaCarrier::DEFAULT)),
+            image_carrier: (self.vision == Some(true))
+                .then(|| self.image_carrier.unwrap_or(MediaCarrier::DEFAULT)),
+            tool_call_replay: self.tool_call_replay,
+        }
+    }
 }
 
 /// The deployment's cost statement for one target.
@@ -3180,6 +3321,22 @@ fn build_backend(
             "llm client {client_name} cannot set both forward_auth and api_key_env"
         )));
     }
+    // A declared placeholder is a promise that this wire can absorb foreign tool lineage.
+    // An empty value would encode `extra_content.google.thought_signature: ""`, which is
+    // neither a signature nor the documented placeholder, and the wire would refuse it with
+    // the very error the declaration exists to prevent.
+    if let Some(placeholder) = config.tool_signature_placeholder.as_deref() {
+        if placeholder.trim().is_empty() {
+            return Err(RunnerError::configuration(format!(
+                "llm client {client_name} tool_signature_placeholder must not be empty"
+            )));
+        }
+        if !matches!(config.format, ClientFormat::OpenAiChat) {
+            return Err(RunnerError::configuration(format!(
+                "llm client {client_name} tool_signature_placeholder is only meaningful for the openai_chat format"
+            )));
+        }
+    }
     let api_key = config
         .api_key_env
         .as_deref()
@@ -3202,6 +3359,7 @@ fn build_backend(
         allowance: budgets.allowance,
         pacing: budgets.pacing,
         cooldown_group: budgets.cooldown_group,
+        tool_signature_placeholder: config.tool_signature_placeholder.clone(),
         ..Default::default()
     };
     let backend = match config.format {

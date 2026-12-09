@@ -56,6 +56,7 @@ fn tool_call(arguments: serde_json::Value, stop_reason: StopReason) -> Response 
                 id: "next".into(),
                 name: "bash".into(),
                 arguments,
+                provider_state: None,
             })],
             url_citations: Vec::new(),
             stop_reason: Some(stop_reason),

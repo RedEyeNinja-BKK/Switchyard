@@ -96,6 +96,7 @@ mod tests {
                         id: "t1".to_string(),
                         name: "bash".to_string(),
                         arguments: serde_json::json!({}),
+                        provider_state: None,
                     }),
                 ],
                 stop_reason: None,

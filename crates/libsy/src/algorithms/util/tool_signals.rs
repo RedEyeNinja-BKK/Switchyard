@@ -1856,6 +1856,7 @@ mod tests {
                 id: String::new(),
                 name: name.to_string(),
                 arguments: json!({}),
+                provider_state: None,
             })],
         )
     }
@@ -1868,6 +1869,7 @@ mod tests {
                 id: String::new(),
                 name: "Bash".to_string(),
                 arguments: json!({"command": command}),
+                provider_state: None,
             })],
         )
     }
@@ -2190,6 +2192,7 @@ mod tests {
                     id: id.to_string(),
                     name: name.to_string(),
                     arguments,
+                    provider_state: None,
                 })],
             )
         };
@@ -2354,6 +2357,7 @@ mod tests {
                     id: String::new(),
                     name: "terminal".to_string(),
                     arguments: json!({"command": "cat run.log"}),
+                    provider_state: None,
                 })],
             );
             ToolSignals::from_request(&call_with_result(call, tr(&output.to_string())), None)
@@ -2628,6 +2632,7 @@ mod tests {
                 id: String::new(),
                 name: "exec_command".to_string(),
                 arguments: cmd,
+                provider_state: None,
             })],
         )
     }
@@ -3022,6 +3027,7 @@ mod tests {
                     id: String::new(),
                     name: "str_replace_based_edit_tool".to_string(),
                     arguments,
+                    provider_state: None,
                 })],
             );
             let request = with_messages(vec![call, tr("print('hi')")]);

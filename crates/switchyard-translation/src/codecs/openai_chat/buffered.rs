@@ -787,10 +787,19 @@ pub(crate) fn decode_openai_tool_call(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    // Google's OpenAI-compatibility surface returns the provider's continuation state in
+    // `tool_calls[].extra_content` (its `thought_signature`). It is opaque and required on a
+    // replay, so it is carried verbatim rather than reconstructed. Absent or null means the
+    // issuer had none.
+    let provider_state = tool_call
+        .get("extra_content")
+        .filter(|state| !state.is_null())
+        .cloned();
     Ok(Some(ToolCall {
         id,
         name,
         arguments,
+        provider_state,
     }))
 }
 
@@ -965,21 +974,51 @@ fn encode_message_without_tool_results_to_openai(
         Role::Tool => "tool",
         Role::User => "user",
     };
-    let tool_calls = message
+    // Continuation state goes back only to a wire that asks for it. A target declares
+    // `tool_signature_placeholder` when it validates a provider signature on a replayed
+    // function call; every other wire treats the field as unknown, so it is dropped rather
+    // than forwarded. Replaying provider-private state only to the wire that issued it is
+    // the rule this gate enforces.
+    let placeholder = policy
+        .target_capabilities
+        .tool_signature_placeholder
+        .as_deref();
+    let mut tool_calls = message
         .content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::ToolCall(call) => Some(json!({
-                "id": call.id,
-                "type": "function",
-                "function": {
-                    "name": call.name,
-                    "arguments": json_string(&call.arguments),
-                },
-            })),
+            ContentBlock::ToolCall(call) => {
+                let mut encoded = json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": json_string(&call.arguments),
+                    },
+                });
+                if placeholder.is_some()
+                    && let Some(state) = &call.provider_state
+                {
+                    encoded["extra_content"] = state.clone();
+                }
+                Some(encoded)
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
+    // A wire that asks for continuation state still receives a call whose issuer supplied
+    // none: the documented placeholder goes on the FIRST call only, matching the shape these
+    // providers return, where only the first part of a parallel step is signed. A call that
+    // carries real state is left byte for byte, so a provider's own signature is never
+    // replaced by the stand-in.
+    if let Some(placeholder) = placeholder
+        && let Some(first) = tool_calls.first_mut()
+        && first.get("extra_content").is_none_or(Value::is_null)
+    {
+        first["extra_content"] = json!({
+            "google": { "thought_signature": placeholder },
+        });
+    }
     let content_blocks = message
         .content
         .iter()

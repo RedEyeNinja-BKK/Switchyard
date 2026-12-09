@@ -101,6 +101,14 @@ pub struct HttpBackendConfig {
     pub attempt_timeout: Option<Duration>,
     /// Maximum gap between events once a stream has started; `None` inherits `timeout`.
     pub stream_idle_timeout: Option<Duration>,
+    /// The documented stand-in this wire accepts for a tool call's provider signature.
+    ///
+    /// Set only for a wire that validates continuation state on a REPLAYED function call.
+    /// Google's OpenAI-compatibility surface is the case this exists for: it refuses a
+    /// replayed call carrying no `thought_signature`, and accepts a literal placeholder for
+    /// a call the wire did not itself issue. A client that omits it sends no continuation
+    /// state, and a target on such a client must keep `tool_call_replay` off.
+    pub tool_signature_placeholder: Option<String>,
 }
 
 impl Default for HttpBackendConfig {
@@ -121,6 +129,7 @@ impl Default for HttpBackendConfig {
             cooldown_group: None,
             attempt_timeout: None,
             stream_idle_timeout: None,
+            tool_signature_placeholder: None,
         }
     }
 }
@@ -235,6 +244,14 @@ impl Backend {
             | Backend::OpenAiResponses(config)
             | Backend::Anthropic(config) => config,
         }
+    }
+
+    /// The documented placeholder this wire accepts for a replayed call's signature.
+    ///
+    /// Consumed by the translation policy, which is assembled per backend because this is a
+    /// property of one wire rather than of a request or of a route.
+    pub fn tool_signature_placeholder(&self) -> Option<&str> {
+        self.config().tool_signature_placeholder.as_deref()
     }
 
     // Static credentials are unused when the caller's authorization is forwarded.

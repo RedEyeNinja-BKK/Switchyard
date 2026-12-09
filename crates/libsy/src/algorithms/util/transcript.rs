@@ -135,6 +135,7 @@ mod tests {
                     id: "call-1".to_string(),
                     name: "bash".to_string(),
                     arguments: json!({"cmd": "ls"}),
+                    provider_state: None,
                 }),
             ],
         );
@@ -179,11 +180,13 @@ mod tests {
                     id: "call-1".to_string(),
                     name: "bash_command".to_string(),
                     arguments: json!({"keystrokes": first_command, "duration": 0.1}),
+                    provider_state: None,
                 }),
                 ContentBlock::ToolCall(ToolCall {
                     id: "call-2".to_string(),
                     name: "bash_command".to_string(),
                     arguments: json!({"keystrokes": second_command, "duration": 0.1}),
+                    provider_state: None,
                 }),
             ],
         );
@@ -226,11 +229,13 @@ mod tests {
                     id: "call-1".to_string(),
                     name: "bash_command".to_string(),
                     arguments: json!({"keystrokes": first_command}),
+                    provider_state: None,
                 }),
                 ContentBlock::ToolCall(ToolCall {
                     id: "call-2".to_string(),
                     name: "bash_command".to_string(),
                     arguments: json!({"keystrokes": second_command}),
+                    provider_state: None,
                 }),
             ],
         );
@@ -263,6 +268,7 @@ mod tests {
                     id: "call-1".to_string(),
                     name: "bash_command".to_string(),
                     arguments: json!({"keystrokes": "sed -n '1,20p' app.py\n", "duration": 0.1}),
+                    provider_state: None,
                 }),
             ],
         );
@@ -302,6 +308,7 @@ mod tests {
                     id: "call-1".to_string(),
                     name: "bash_command".to_string(),
                     arguments: json!({"keystrokes": first_command}),
+                    provider_state: None,
                 }),
             ],
         );
@@ -333,6 +340,7 @@ mod tests {
                     id: "call-1".to_string(),
                     name: "bash_command".to_string(),
                     arguments: json!({"keystrokes": command}),
+                    provider_state: None,
                 }),
             ],
         );

@@ -36,6 +36,7 @@ fn request_for(case: CapabilityCase) -> LlmRequest {
             id: "call_1".to_string(),
             name: "lookup".to_string(),
             arguments: json!({}),
+            provider_state: None,
         })),
         CapabilityCase::Images => Some(ContentBlock::Image {
             source: ImageSource::Url {

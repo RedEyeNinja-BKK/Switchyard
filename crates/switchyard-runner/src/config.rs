@@ -1254,7 +1254,11 @@ impl DeploymentConfig {
             // terminal targets get the same credential resolution, decision clients and runtime
             // model groups as any other lane. Nothing about the primary lane changes.
             if let Some(declaration) = &config.terminal_fallback {
-                let tiers = self.validate_terminal_fallback(route_name, config, declaration)?;
+                // The validator answers in target ids and owns every refusal; the lane is built
+                // by name. Running both keeps one source of refusals and one vocabulary per
+                // consumer.
+                self.validate_terminal_fallback(route_name, config, declaration)?;
+                let tiers = self.terminal_tier_names(route_name, declaration)?;
                 let mut terminal_tiers = Vec::with_capacity(tiers.len());
                 for members in &tiers {
                     // Each tier is built as its own lane over the SAME client set and the SAME
@@ -1787,6 +1791,47 @@ impl DeploymentConfig {
             }
         }
         Ok(true)
+    }
+
+    /// Resolves the declared terminal tiers to the configuration NAMES of their members.
+    ///
+    /// Separate from [`Self::validate_terminal_fallback`] because the two callers need
+    /// different things from the same declaration, and conflating them was a defect: the
+    /// validator answers in target IDS (what a `ModelId` means on the wire), while a lane is
+    /// built by name, because `resolve_named_targets` keys on the `[targets.*]` name. Building
+    /// the terminal lane from the ids made every declared terminal leg unresolvable -- the
+    /// route failed to load with "references unknown target vendor/terminal-model".
+    ///
+    /// The validator still runs first and owns every refusal, so this function only has to
+    /// answer the same question in the other vocabulary.
+    /// Resolves the declared terminal legs to configuration *names*.
+    ///
+    /// `validate_terminal_fallback` answers in target ids because it also owns the refusals and
+    /// the duplicate bookkeeping. A lane, however, is built from names: `AlgorithmSpec` carries
+    /// configuration keys and `resolve_named_targets` looks them up directly. Handing ids to the
+    /// lane builder therefore failed with "references unknown target vendor/terminal-model".
+    fn terminal_tier_names(
+        &self,
+        route_name: &str,
+        declaration: &TerminalFallback,
+    ) -> RunnerResult<Vec<Vec<String>>> {
+        let tiers = declaration.tiers();
+        let mut resolved: Vec<Vec<String>> = Vec::with_capacity(tiers.len());
+        for (index, tier) in tiers.iter().enumerate() {
+            let names = tier.names();
+            let mut tier_names = Vec::with_capacity(names.len());
+            for name in names {
+                if !self.targets.contains_key(name) {
+                    return Err(RunnerError::configuration(format!(
+                        "route {route_name} terminal_fallback tier {} names unknown target {name}",
+                        index + 1
+                    )));
+                }
+                tier_names.push(name.to_string());
+            }
+            resolved.push(tier_names);
+        }
+        Ok(resolved)
     }
 
     fn validate_terminal_fallback(

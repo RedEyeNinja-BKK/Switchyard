@@ -42,7 +42,9 @@ schema_version = 1
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "{endpoint}/v1"
-max_retries = 1
+# No retry: the cases using this fixture assert the exact sequence of provider models called,
+# and a retried 503 would enter that sequence twice. Which leg is tried next is the question.
+max_retries = 0
 failure_cooldown_ms = 0
 
 [targets.free_first]
@@ -659,8 +661,14 @@ async fn an_allowance_only_route_with_no_declared_domains_still_reaches_its_term
         "allowance_only",
         r#"["terminal_paid"]"#,
     );
+    // Assert the DECLARATIONS, not the substring: `terminal_config` spells `allowance_only` and
+    // its own comment says "domains", so `!source.contains("domains")` matched prose and could
+    // never pass. A configuration key is `domains =` / `pool_groups =` at the start of a line.
     assert!(
-        !source.contains("domains") && !source.contains("pool_groups"),
+        !source.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with("domains =") || line.starts_with("pool_groups =")
+        }),
         "the fixture must declare no allowance domains for this case to mean anything"
     );
     let runner = Runner::from_toml(&source).expect("deployment must load");
@@ -923,7 +931,12 @@ async fn an_undeclared_pool_advances_when_the_route_declares_the_grant() {
         .execute(request(), None)
         .await
         .expect("an authorized undeclared pool must reach the peer that can serve");
-    assert_eq!(output.selected_model, "second");
+    // Opening candidate, then the leg that answered -- see the note on the declared-pool case.
+    assert_eq!(output.selected_model, "first");
+    assert_eq!(
+        output.response.served_model().map(|model| model.as_str()),
+        Some("second")
+    );
     assert_eq!(
         models_called(&server).await,
         vec!["vendor/first-model".to_owned(), "vendor/second-model".to_owned()],

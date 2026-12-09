@@ -78,9 +78,23 @@ pub(crate) async fn live_websocket(
 
     let google_url = upstream_ws_url(&primary, &api_key);
     let setup = build_setup(&capability);
+    // Resolved before the upgrade so a declaration problem is a decision made here, at
+    // admission, rather than a limit silently skipped inside the session task.
+    let limits = SessionLimits::from_capability(&capability, &primary);
+    let redactor = std::sync::Arc::clone(&state.redactor);
 
     ws.on_upgrade(move |client_socket| async move {
-        live_session(client_socket, &google_url, &setup, capability, primary, ticket).await;
+        live_session(
+            client_socket,
+            &google_url,
+            &setup,
+            capability,
+            primary,
+            ticket,
+            limits,
+            &redactor,
+        )
+        .await;
     })
 }
 
@@ -143,6 +157,58 @@ fn build_setup(capability: &ResolvedCapability) -> serde_json::Value {
     setup
 }
 
+/// The ceilings one Live session is held to, resolved once from the declaration.
+///
+/// Both are declared per target rather than per request because a stateful session has no
+/// request boundary to bound it: the caller keeps the socket open, so the deployment has to
+/// say in advance how long a session may run and how much audio it may deliver. Resolving
+/// them once keeps the enforcement total — a `None` here is a *declared* absence, decided at
+/// load, not a limit the runtime might forget to look up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionLimits {
+    /// Wall-clock ceiling of one session, from the target's `timeout_seconds`.
+    duration: Option<std::time::Duration>,
+    /// Largest delivered audio payload one session may carry, in bytes.
+    audio_bytes: Option<u64>,
+}
+
+impl SessionLimits {
+    fn from_capability(capability: &ResolvedCapability, primary: &CapabilityTarget) -> Self {
+        // The client's own `timeout_seconds` is the wall-clock ceiling the declaration
+        // already carries for every Live lane; a capability-level field would be a second
+        // authority for one number.
+        Self {
+            duration: primary.timeout_seconds.map(std::time::Duration::from_secs),
+            audio_bytes: capability.max_session_audio_bytes,
+        }
+    }
+
+    /// Whether the session has outlived its declared ceiling.
+    fn duration_exceeded(&self, elapsed: std::time::Duration) -> bool {
+        self.duration.is_some_and(|ceiling| elapsed >= ceiling)
+    }
+
+    /// Whether delivering `next` more bytes would exceed the declared media ceiling.
+    ///
+    /// Counted on what the *caller sends*: that is the payload the upstream bills for, and it
+    /// is the only quantity whose growth this process can observe before Google acts on it.
+    fn audio_ceiling_reached(&self, delivered: u64) -> bool {
+        self.audio_bytes.is_some_and(|ceiling| delivered >= ceiling)
+    }
+}
+
+/// Whether a session's admission reservation is given back when it ends this way.
+///
+/// A Live session reserves one unit at connect and the provider bills a *stateful* session
+/// from the moment it is established, not per frame. So the only ending that may be refunded
+/// is one where nothing was ever established. Everything after the connect — including a
+/// caller who hangs up immediately, a setup the upstream rejects, and a frame that fails
+/// mid-session — may already have been counted and billed, and refunding it would make the
+/// local ledger understate the bill.
+fn refunds_reservation(established: bool) -> bool {
+    !established
+}
+
 /// Runs one bridged Live session between the caller's WebSocket and Google's.
 async fn live_session(
     client_socket: WebSocket,
@@ -151,52 +217,83 @@ async fn live_session(
     capability: ResolvedCapability,
     primary: CapabilityTarget,
     ticket: Option<PacingTicket>,
+    limits: SessionLimits,
+    redactor: &crate::redaction::Redactor,
 ) {
     // Connect to Google and send the setup as the first frame. `connect_async` performs the
     // handshake itself, so the URL is passed whole rather than parsed here; parsing it first
     // would only re-encode the credential into a second owned string.
+    // No upstream session exists yet, so a failure here positively establishes non-dispatch
+    // and the reservation may be given back.
     let (mut google_ws, _response) = match tokio_tungstenite::connect_async(google_url).await {
         Ok((ws, response)) => (ws, response),
         Err(error) => {
-            // The cause is kept off the client-visible path: the URL carries the server's
-            // own key, so it must never be rendered into a response.
+            // `tungstenite` renders the request URL into its display form, and that URL
+            // carries the server's own key. The cause is therefore redacted before it is
+            // logged, not merely kept out of the client-visible response.
             tracing::error!(
-                "live {}: cannot connect to upstream Live endpoint: {error}",
-                capability.id
+                "live {}: cannot connect to upstream Live endpoint: {}",
+                capability.id,
+                redactor.text(error.to_string())
             );
-            release_physical_call(&primary, &ticket);
+            if refunds_reservation(false) {
+                release_physical_call(&primary, &ticket);
+            }
             return;
         }
     };
 
+    // The socket is established from here on: the provider can have counted this session, so
+    // every later exit retains the reservation.
+    let established_at = std::time::Instant::now();
+
     // Send setup as the first frame.
     let setup_text = serde_json::to_string(setup).unwrap();
+    // The setup carries the system instruction, which is not a credential, so it stays at
+    // debug; the redactor still runs over it because a deployment may name a key-shaped
+    // string in an instruction and this is the one line that would print it.
     tracing::debug!(
         "live {}: sending setup to upstream: {}",
         capability.id,
-        setup_text
+        redactor.text(setup_text.clone())
     );
     if google_ws
-        .send(tungstenite::Message::Text(setup_text.clone().into()))
+        .send(tungstenite::Message::Text(setup_text.into()))
         .await
         .is_err()
     {
         tracing::error!("live {}: cannot send setup upstream", capability.id);
-        release_physical_call(&primary, &ticket);
+        // The upstream session was established, so the provider may have billed it even
+        // though the setup frame never landed. Retained, deliberately.
         return;
     }
 
     let (mut client_tx, mut client_rx) = client_socket.split();
     let (mut google_tx, mut google_rx) = google_ws.split();
 
-    // Client → Google: forward every caller frame as-is.
+    // Client → Google: forward every caller frame as-is, up to the declared media ceiling.
     let client_to_google = async {
+        let mut delivered: u64 = 0;
         while let Some(Ok(message)) = client_rx.next().await {
             let forwarded = match message {
                 Message::Text(text) => {
                     tungstenite::Message::Text(text.as_str().to_owned().into())
                 }
-                Message::Binary(bytes) => tungstenite::Message::Binary(bytes),
+                Message::Binary(bytes) => {
+                    // The ceiling is checked *before* the frame is forwarded, so a caller
+                    // cannot cross it by sending one more chunk than the budget allows.
+                    delivered = delivered.saturating_add(bytes.len() as u64);
+                    if limits.audio_ceiling_reached(delivered) {
+                        tracing::warn!(
+                            "live {}: session reached its declared {} -byte media ceiling after \
+                             {delivered} bytes; closing",
+                            capability.id,
+                            limits.audio_bytes.unwrap_or_default()
+                        );
+                        break;
+                    }
+                    tungstenite::Message::Binary(bytes)
+                }
                 // The transport answers ping and pong on both legs, so forwarding them would
                 // duplicate a heartbeat the peer has already had acknowledged. A close frame
                 // ends this direction; the other one is cancelled by the select below.
@@ -235,18 +332,45 @@ async fn live_session(
         }
     };
 
+    // The wall-clock ceiling is a fourth arm rather than a check after the fact: a caller
+    // who opens the socket and then goes silent would otherwise hold the project's minute
+    // window with no traffic at all to observe. `pending()` when no ceiling is declared
+    // keeps the arm inert instead of inventing one.
+    let deadline = async {
+        match limits.duration {
+            Some(ceiling) => tokio::time::sleep(ceiling).await,
+            None => std::future::pending().await,
+        }
+    };
+
     tokio::select! {
         _ = client_to_google => {},
         _ = google_to_client => {},
+        _ = deadline => {
+            tracing::warn!(
+                "live {}: session exceeded its declared {}s ceiling; closing",
+                capability.id,
+                limits.duration.unwrap_or_default().as_secs()
+            );
+        }
     }
 
-    tracing::debug!("live {}: session ended", capability.id);
+    let elapsed = established_at.elapsed();
+    tracing::debug!(
+        "live {}: session ended after {:?}",
+        capability.id,
+        elapsed
+    );
     // Best-effort close of the upstream session via the sender half; the caller side is
     // closed by axum when the upgrade future returns.
     let _ = google_tx.close().await;
-    // Released against the same target the session was reserved on, so the credit lands on
-    // the budget the charge came from.
-    release_physical_call(&primary, &ticket);
+    // A session that was established is not refunded, even if it ended at once: the provider
+    // bills a stateful session from establishment, and this process cannot prove otherwise.
+    if refunds_reservation(true) {
+        // Released against the same target the session was reserved on, so the credit lands
+        // on the budget the charge came from.
+        release_physical_call(&primary, &ticket);
+    }
 }
 
 
@@ -418,5 +542,101 @@ mod tests {
     fn contract_error_maps_to_invalid_request() {
         let response = contract_error(StatusCode::BAD_REQUEST, "bad shape".to_string());
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn an_established_session_keeps_its_reservation() {
+        // The provider bills a stateful session from establishment. A caller who hangs up
+        // immediately, and a setup the upstream rejects, both happen after that point, so
+        // neither may be refunded.
+        assert!(!refunds_reservation(true));
+    }
+
+    #[test]
+    fn a_session_that_never_connected_is_refunded() {
+        assert!(refunds_reservation(false));
+    }
+
+    #[test]
+    fn the_declared_duration_is_the_session_ceiling() {
+        let capability = live_capability();
+        let primary = CapabilityTarget {
+            client: capability.client.clone(),
+            format: capability.format,
+            url: capability.url.clone(),
+            model: capability.model.clone(),
+            api_key_env: capability.api_key_env.clone(),
+            timeout_seconds: Some(300),
+            budget: None,
+        };
+        let limits = SessionLimits::from_capability(&capability, &primary);
+        assert_eq!(
+            limits.duration,
+            Some(std::time::Duration::from_secs(300)),
+            "the client's declared timeout_seconds is the wall-clock ceiling"
+        );
+        assert!(!limits.duration_exceeded(std::time::Duration::from_secs(299)));
+        assert!(
+            limits.duration_exceeded(std::time::Duration::from_secs(300)),
+            "a session is out of time once it reaches the ceiling, not after it"
+        );
+    }
+
+    #[test]
+    fn an_undeclared_duration_never_expires() {
+        // `pending()` is not the same as a zero ceiling: an undeclared duration must not
+        // close a session at once.
+        let capability = live_capability();
+        let primary = CapabilityTarget {
+            client: capability.client.clone(),
+            format: capability.format,
+            url: capability.url.clone(),
+            model: capability.model.clone(),
+            api_key_env: capability.api_key_env.clone(),
+            timeout_seconds: None,
+            budget: None,
+        };
+        let limits = SessionLimits::from_capability(&capability, &primary);
+        assert_eq!(limits.duration, None);
+        assert!(!limits.duration_exceeded(std::time::Duration::from_secs(u32::MAX.into())));
+    }
+
+    #[test]
+    fn the_media_ceiling_is_enforced_before_the_frame_crosses() {
+        let mut capability = live_capability();
+        capability.max_session_audio_bytes = Some(1024);
+        let primary = CapabilityTarget {
+            client: capability.client.clone(),
+            format: capability.format,
+            url: capability.url.clone(),
+            model: capability.model.clone(),
+            api_key_env: capability.api_key_env.clone(),
+            timeout_seconds: capability.timeout_seconds,
+            budget: None,
+        };
+        let limits = SessionLimits::from_capability(&capability, &primary);
+        assert!(!limits.audio_ceiling_reached(1023));
+        assert!(limits.audio_ceiling_reached(1024));
+        assert!(
+            limits.audio_ceiling_reached(4096),
+            "a session already over its ceiling stays over it"
+        );
+    }
+
+    #[test]
+    fn an_undeclared_media_ceiling_admits_every_frame() {
+        let capability = live_capability();
+        let primary = CapabilityTarget {
+            client: capability.client.clone(),
+            format: capability.format,
+            url: capability.url.clone(),
+            model: capability.model.clone(),
+            api_key_env: capability.api_key_env.clone(),
+            timeout_seconds: capability.timeout_seconds,
+            budget: None,
+        };
+        let limits = SessionLimits::from_capability(&capability, &primary);
+        assert_eq!(limits.audio_bytes, None);
+        assert!(!limits.audio_ceiling_reached(u64::MAX));
     }
 }

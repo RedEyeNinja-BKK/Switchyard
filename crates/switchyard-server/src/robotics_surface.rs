@@ -31,7 +31,7 @@ use switchyard_runner::capability::ResolvedCapability;
 
 use crate::ServerState;
 use crate::capability_admission::{
-    contract_error, error_body, release_physical_call, reserve_physical_call_for,
+    contract_error, error_body, release_if_not_dispatched, reserve_physical_call_for,
     upstream_contract_error,
 };
 use crate::capability_surfaces::{no_dispatchable_engine, unknown_capability};
@@ -720,22 +720,50 @@ pub(crate) async fn spatial(
     let response = match builder.send().await {
         Ok(response) => response,
         Err(error) => {
-            release_physical_call(primary, &ticket);
+            // Only a provable non-dispatch is refunded; the shared predicate is the one
+            // authority on that, so this surface cannot drift into a looser reading than the
+            // other eight.
+            let refunded = release_if_not_dispatched(primary, &ticket, &error);
             return contract_error(
                 StatusCode::BAD_GATEWAY,
-                format!("capability {} is unreachable: {}", capability.id, error),
+                format!(
+                    "capability {} is unreachable: {} (reservation {})",
+                    capability.id,
+                    error,
+                    if refunded {
+                        "released: never dispatched"
+                    } else {
+                        "retained: dispatch possible"
+                    }
+                ),
             );
         }
     };
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let body = response.bytes().await.unwrap_or_default();
+    // A body that cannot be read is its own upstream failure, not an empty body. Treating it
+    // as empty would report an empty scene as if the model had answered, and on a non-success
+    // status it would attach the wrong reason to a real provider error.
+    let body = match response.bytes().await {
+        Ok(body) => body,
+        Err(error) => {
+            // The status line arrived, so the request reached the provider: retained.
+            return contract_error(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "capability {} returned {status} but its body could not be read: {error} \
+                     (reservation retained: dispatch established)",
+                ),
+            );
+        }
+    };
     if !status.is_success() {
-        release_physical_call(primary, &ticket);
+        // The provider answered, so it counted the call; the shared predicate already
+        // established that a refund here would understate the bill.
         return error_body(
             status,
             format!(
-                "capability {} failed: {}",
+                "capability {} failed: {} (reservation retained: dispatch established)",
                 capability.id,
                 String::from_utf8_lossy(&body)
             ),

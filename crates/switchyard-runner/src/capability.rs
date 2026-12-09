@@ -801,6 +801,29 @@ pub(crate) fn validate_sections(
                          instruction text, or omit the field"
                     ));
                 }
+                // A Live session is stateful, so neither resource it can consume without
+                // bound has a request boundary to stop it. Both ceilings are therefore
+                // declared rather than inferred, on the same reasoning as a music session's
+                // audio ceiling: a limit read at admission cannot be forgotten at runtime.
+                let Some(limit) = capability.max_session_audio_bytes else {
+                    return Err(format!(
+                        "capability {name} serves a Live session and must declare \
+                         max_session_audio_bytes, the audio one session may carry; a stateful \
+                         session has no request boundary to bound it"
+                    ));
+                };
+                if limit == 0 {
+                    return Err(format!(
+                        "capability {name} declares max_session_audio_bytes = 0, which would \
+                         admit no audio at all"
+                    ));
+                }
+                if client.timeout_seconds.is_none() {
+                    return Err(format!(
+                        "capability client {client_name} serves a Live session and must declare \
+                         timeout_seconds, the wall-clock ceiling of one session"
+                    ));
+                }
             }
             CapabilityFormat::GoogleMusic => {
                 // A music session has no request boundary, so the ceiling on what one session
@@ -2448,14 +2471,53 @@ daily_request_limit = 1000
                 "model = \"gemini-embedding-001\"",
                 "model = \"gemini-3.8-live\"",
             );
+        // A Live session is stateful, so both ceilings are declared: the wall-clock ceiling
+        // on the client and the delivered-audio ceiling on the capability.
+        let live_client = client.replace(
+            "api_key_env = \"SWITCHYARD_GEMINI_API_KEY\"",
+            "api_key_env = \"SWITCHYARD_GEMINI_API_KEY\"\ntimeout_seconds = 300",
+        );
         let base = format!(
-            "{client}\n[capabilities.live]\nid = \"live\"\ntarget = \"gemini\"\n\
-             response_modalities = [\"AUDIO\"]\nsystem_instruction = \"You are a helpful assistant.\"\n"
+            "{live_client}\n[capabilities.live]\nid = \"live\"\ntarget = \"gemini\"\n\
+             response_modalities = [\"AUDIO\"]\nsystem_instruction = \"You are a helpful assistant.\"\n\
+             max_session_audio_bytes = 33554432\n"
         );
         let loaded = deployment(&base);
         loaded
             .validate()
             .expect("a complete Live capability is valid");
+
+        // A stateful session has no request boundary, so an undeclared audio ceiling is the
+        // one field that would let a caller hold a session open at the deployment's expense.
+        let no_ceiling = base.replace("max_session_audio_bytes = 33554432\n", "");
+        assert!(
+            deployment(&no_ceiling)
+                .validate()
+                .expect_err("a Live capability requires max_session_audio_bytes")
+                .contains("must declare max_session_audio_bytes")
+        );
+        // Zero is not a ceiling, it is a promise to deliver nothing.
+        let zero_ceiling =
+            base.replace("max_session_audio_bytes = 33554432", "max_session_audio_bytes = 0");
+        assert!(
+            deployment(&zero_ceiling)
+                .validate()
+                .expect_err("a zero audio ceiling would admit no audio")
+                .contains("would admit no audio")
+        );
+        // The wall-clock ceiling is the client's, and a Live client without one has no bound
+        // on how long one caller may hold the project's window.
+        let no_timeout = format!(
+            "{client}\n[capabilities.live]\nid = \"live\"\ntarget = \"gemini\"\n\
+             response_modalities = [\"AUDIO\"]\nsystem_instruction = \"You are a helpful assistant.\"\n\
+             max_session_audio_bytes = 33554432\n"
+        );
+        assert!(
+            deployment(&no_timeout)
+                .validate()
+                .expect_err("a Live client requires timeout_seconds")
+                .contains("must declare timeout_seconds")
+        );
         let resolved = resolve_fixture(&loaded);
         assert!(resolved["live"].serves_live());
         assert_eq!(

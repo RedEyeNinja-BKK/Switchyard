@@ -399,4 +399,3 @@ fn is_client_message(text: &str) -> bool {
         "realtimeInput" | "clientContent" | "toolResponse" | "realtimeInputBuffer"
     )
 }
-

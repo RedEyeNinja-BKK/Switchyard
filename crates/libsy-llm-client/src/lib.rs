@@ -49,7 +49,7 @@ pub use client::{AuxiliaryOperation, ModelConfig, TranslatingLlmClient};
 pub use economic::{
     AttemptEvidence, AttemptOutcome, EconomicVerdict, SpendTier, TargetSpend, TerminalPolicy,
     all_eligible_spent, authorize_terminal, classify_client_error, declared_domains_exhausted,
-    evidence_authorizes_paid_leg, opening_dispatch_allowed, permits_dispatch,
+    evidence_authorizes_paid_leg, hop_admitted, opening_dispatch_allowed, permits_dispatch,
 };
 pub use error::{LlmClientError, Result};
 pub use observation::{ModelCallObservation, RunObservation, RunObserver};

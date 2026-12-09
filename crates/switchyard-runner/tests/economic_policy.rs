@@ -877,51 +877,19 @@ async fn a_declared_paid_pool_advances_through_every_leg() {
 }
 
 #[tokio::test]
-async fn an_undeclared_pool_advances_only_when_the_route_authorizes_it() {
-    // The owner's exact constraint, as a test: a pool where nobody stated what a request costs
-    // must not advance on the absence of a free member. The grant is the only thing that lets
-    // it, and the same fixture proves both directions.
+async fn an_undeclared_pool_advances_on_native_failover_without_authority() {
+    // An undeclared pool is *unpriced*, not metered. Nobody stated that a request here costs
+    // anything, so moving from one unpriced peer to the next introduces no spending claim and
+    // native's own failover rule governs. No grant is involved and none is needed.
+    //
+    // This is the direction the live configuration depends on: it declares no `spend_tier` and
+    // no `paid_pool_authorized` on any target while running twelve multi-leg routes, so an
+    // all-undeclared pool that could not fail over would take failover down with it. The
+    // contrast that carries the economic meaning is `declared_pool` (every peer `paid`), where
+    // the absence of the grant *does* stop the walk -- see `declared_pool`'s cases below.
     let server = MockServer::start().await;
     let runner = Runner::from_toml(&undeclared_pool(&server.uri(), ""))
         .expect("an undeclared pool loads; it simply carries no grant");
-    let route = runner.route("chat").expect("route");
-
-    respond(&server, "vendor/first-model", unavailable(), 1).await;
-
-    match route.execute(request(), None).await {
-        Ok(output) => panic!(
-            "an undeclared pool advanced without a grant; served {:?}",
-            output.response.served_model()
-        ),
-        Err(RunnerError::Algorithm(LibsyError::ClientCall { target, .. })) => {
-            assert_eq!(
-                target.as_str(),
-                "first",
-                "an Unknown-only pool must end on the leg that actually failed"
-            );
-        }
-        Err(other) => panic!("expected the first peer's failure: {other}"),
-    }
-    assert_eq!(
-        models_called(&server).await,
-        vec!["vendor/first-model".to_owned()],
-        "with no grant, an Unknown-only pool must not try a second peer"
-    );
-    server.verify().await;
-}
-
-#[tokio::test]
-async fn an_undeclared_pool_advances_when_the_route_declares_the_grant() {
-    // The mirror of the case above, on the same fixture shape. Together they show the outcome
-    // is decided by the declaration and not by the pool's membership: identical targets, same
-    // failure, opposite result. A single-direction test would pass for a rule that simply
-    // always advanced, or one that never did.
-    let server = MockServer::start().await;
-    let runner = Runner::from_toml(&undeclared_pool(
-        &server.uri(),
-        "paid_pool_authorized = true",
-    ))
-    .expect("an undeclared pool may carry the grant: pricing is a separate statement");
     let route = runner.route("chat").expect("route");
 
     respond(&server, "vendor/first-model", unavailable(), 1).await;
@@ -936,17 +904,109 @@ async fn an_undeclared_pool_advances_when_the_route_declares_the_grant() {
     let output = route
         .execute(request(), None)
         .await
-        .expect("an authorized undeclared pool must reach the peer that can serve");
-    // Opening candidate, then the leg that answered -- see the note on the declared-pool case.
-    assert_eq!(output.selected_model, "first");
+        .expect("an unpriced pool fails over on native's rule without any authority");
     assert_eq!(
         output.response.served_model().map(|model| model.as_str()),
-        Some("second")
+        Some("second"),
+        "the route must end on the peer that actually answered"
     );
     assert_eq!(
         models_called(&server).await,
-        vec!["vendor/first-model".to_owned(), "vendor/second-model".to_owned()],
-        "the grant covers undeclared peers; only a free member is excluded"
+        vec![
+            "vendor/first-model".to_owned(),
+            "vendor/second-model".to_owned(),
+        ],
+        "every unpriced peer is dispatchable; a 503 on the first must reach the second"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn an_undeclared_pool_does_not_reach_a_paid_peer_without_authority() {
+    // The boundary of the rule above. `Unknown` peers may follow one another, but a peer the
+    // deployment declared `paid` is a purchase, and no failure on an unpriced leg establishes
+    // authority to make it. The pool therefore advances through the unpriced leg and stops
+    // there -- it does not skip past the paid peer to some later cheap one, and it does not
+    // buy the paid one either.
+    //
+    // Without this case the rule above would be satisfied by a gate that simply never refused
+    // anything, which is the failure mode the whole economic layer exists to prevent.
+    let server = MockServer::start().await;
+    let toml = undeclared_pool(&server.uri(), "").replace(
+        "[targets.third]\nid = \"vendor/third-model\"\nllm_client = \"primary\"",
+        "[targets.third]\nid = \"vendor/third-model\"\nllm_client = \"primary\"\nspend_tier = \"paid\"",
+    );
+    assert!(
+        toml.contains("spend_tier = \"paid\""),
+        "the fixture edit must have applied, or this test proves nothing"
+    );
+    let runner = Runner::from_toml(&toml).expect("a mixed pool loads");
+    let route = runner.route("chat").expect("route");
+
+    respond(&server, "vendor/first-model", unavailable(), 1).await;
+    respond(&server, "vendor/second-model", unavailable(), 1).await;
+
+    match route.execute(request(), None).await {
+        Ok(output) => panic!(
+            "a paid peer was bought with no authority; served {:?}",
+            output.response.served_model()
+        ),
+        Err(RunnerError::Algorithm(LibsyError::ClientCall { target, .. })) => {
+            assert_eq!(
+                target.as_str(),
+                "second",
+                "the route must stop on the last unpriced failure, not claim the paid peer ran"
+            );
+        }
+        Err(other) => panic!("expected the second peer's failure: {other}"),
+    }
+    assert_eq!(
+        models_called(&server).await,
+        vec![
+            "vendor/first-model".to_owned(),
+            "vendor/second-model".to_owned(),
+        ],
+        "the paid peer must not be dispatched without paid authority"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn an_absent_grant_is_not_authority_on_a_paid_pool() {
+    // The third state of the same key. `paid_pool_authorized = true` advances a paid pool
+    // (`a_declared_paid_pool_advances_through_every_leg`), `= false` refuses it
+    // (`an_explicitly_false_grant_is_native_behaviour`), and this case covers the one that is
+    // easiest to get wrong: omitted entirely. Absence must behave as a refusal, because a key a
+    // deployment never wrote is not a statement that it consents to being billed.
+    //
+    // The pool is the declared one on purpose. On an unpriced pool the grant decides nothing --
+    // no leg there is a purchase, so the walk advances either way -- and asserting a refusal
+    // against that shape would be testing the wrong fixture.
+    let server = MockServer::start().await;
+    let runner = Runner::from_toml(&declared_pool(&server.uri(), ""))
+        .expect("a paid pool loads without the key; it simply carries no grant");
+    let route = runner.route("chat").expect("route");
+
+    respond(&server, "vendor/first-model", unavailable(), 1).await;
+
+    match route.execute(request(), None).await {
+        Ok(output) => panic!(
+            "an omitted grant authorized paid failover; served {:?}",
+            output.response.served_model()
+        ),
+        Err(RunnerError::Algorithm(LibsyError::ClientCall { target, .. })) => {
+            assert_eq!(
+                target.as_str(),
+                "first",
+                "with no grant the route must end on the leg that actually failed"
+            );
+        }
+        Err(other) => panic!("expected the first peer's failure: {other}"),
+    }
+    assert_eq!(
+        models_called(&server).await,
+        vec!["vendor/first-model".to_owned()],
+        "an omitted grant must not dispatch a second billed peer"
     );
     server.verify().await;
 }

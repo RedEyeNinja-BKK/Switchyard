@@ -243,40 +243,51 @@ pub const fn permits_dispatch(tier: SpendTier, paid_authorized: bool) -> bool {
     }
 }
 
-/// The cost rank of a tier, used only to answer whether a transition escalates.
+/// Whether dispatching to `tier` commits to billed capacity.
 ///
-/// `Free` is the cheapest class. `Unknown` and `Paid` share a rank because neither is proven
-/// free: a route cannot conclude that moving between two possibly-metered legs has left the
-/// money question unchanged in the only direction that matters, but it also cannot claim a new
-/// decision is being made. Collapsing them keeps the rule "does this transition cost strictly
-/// more than the leg it leaves" rather than inventing a total order the deployment never stated.
-const fn cost_rank(tier: SpendTier) -> u8 {
-    match tier {
-        SpendTier::Free => 0,
-        SpendTier::Unknown | SpendTier::Paid => 1,
-    }
+/// `Paid` is the only declaration that says so. This is the whole reason the vocabulary has three
+/// values: [`SpendTier::Unknown`] records that the deployment *did not state* a cost, which is
+/// neither a claim that the leg is billed nor a claim that it is free. Reading it as billed
+/// refuses capacity the deployment never said cost anything; reading it as free is the error
+/// [`permits_dispatch`] exists to prevent.
+const fn is_billed(tier: SpendTier) -> bool {
+    matches!(tier, SpendTier::Paid)
 }
 
-/// Whether advancing from a failed leg to a later candidate costs strictly more.
+/// Whether advancing from a failed leg to a later candidate is a *new spending decision*.
 ///
-/// This is the question the route actually needs on a retry, and it is deliberately narrower than
-/// [`permits_dispatch`]. Once a leg has failed for a reason the deployment's own failover policy
-/// considers routable, trying a peer *of the same declared cost class* is not a new spending
-/// decision -- it is what failover means. Judging that transition with [`permits_dispatch`]
-/// instead would refuse every peer of an all-undeclared deployment, so a route that simply had not
-/// priced its targets yet could never fail over at all.
+/// This is the question the route needs on a retry, and it is deliberately narrower than
+/// [`permits_dispatch`]. Judge every hop with that function instead and the gate refuses every
+/// peer of an all-undeclared deployment: `Unknown` never satisfies it without authority, and a
+/// failure on an `Unknown` leg cannot latch any, so the route can never fail over at all. That is
+/// not hypothetical -- the live deployment declares no tier and no grant on any of its
+/// fifty-four targets while running twelve multi-leg routes, so an all-undeclared deployment is
+/// the shape this gate actually has to handle.
 ///
-/// What must never pass is the genuine escalation: a declared-free leg leaving its failure to be
-/// answered by a leg that is not shown to be free. `Unknown` is not free, so `Free -> Unknown` and
-/// `Free -> Paid` are both escalations and both need the authority that only a free leg's
-/// affirmative exhaustion can supply.
+/// Two things make a transition a purchase, and only two:
+///
+/// * It lands on a leg declared [`SpendTier::Paid`]. That leg is billed, and choosing to be
+///   billed is the decision [`permits_dispatch`] gates. This includes `Paid -> Paid`: a second
+///   billed call is a second purchase, not a continuation of the first, and it is what makes an
+///   absent or explicitly-declined grant mean anything on a paid pool.
+/// * It leaves a leg declared [`SpendTier::Free`] for one that is not. Free-first is a promise
+///   that the free capacity is tried first, so a later leg not itself shown to be free is exactly
+///   what that promise forbids reaching for on the strength of an unrelated failure.
+///
+/// Everything else is native's failover rule and nothing more. In particular `Unknown -> Unknown`
+/// is not a purchase: neither leg is declared to cost anything, so no spending claim is
+/// introduced or increased, and the deployment's own candidate order governs. A transition *off*
+/// a paid leg is not a new purchase either -- the money was committed at the leg that failed, and
+/// moving to a leg not declared billed claims nothing further.
 ///
 /// `None` means no leg has failed yet, so there is no transition to judge; the opening dispatch
 /// is [`opening_dispatch_allowed`]'s question, not this one.
 pub const fn transition_escalates(from: Option<SpendTier>, to: SpendTier) -> bool {
     match from {
         None => false,
-        Some(previous) => cost_rank(to) > cost_rank(previous),
+        Some(previous) => {
+            is_billed(to) || (matches!(previous, SpendTier::Free) && !matches!(to, SpendTier::Free))
+        }
     }
 }
 
@@ -342,6 +353,31 @@ pub const fn evidence_authorizes_paid_leg(
     }
 }
 
+/// Whether a hop from `from` to `to` may be dispatched under the route's current authority.
+///
+/// This is the single predicate the run loop asks in both places it needs the answer: before
+/// dispatching a candidate, and when deciding that the route has nothing left to try. Those two
+/// questions must never be answered by different rules -- when they were, a refused `Paid` leg
+/// followed by an unpriced one made the loop announce that nothing remained while a leg it would
+/// happily have dispatched sat behind it. Sharing the function makes that divergence impossible
+/// rather than merely unlikely.
+///
+/// `from` is the tier of the leg whose failure is being left, or `None` on the opening dispatch,
+/// where there is no transition to judge. `pool_grant` is the route's own
+/// `paid_pool_authorized` declaration, which covers every peer it names that is not declared
+/// free.
+pub const fn hop_admitted(
+    from: Option<SpendTier>,
+    to: SpendTier,
+    paid_authorized: bool,
+    pool_grant: bool,
+) -> bool {
+    if !transition_escalates(from, to) {
+        return true;
+    }
+    permits_dispatch(to, paid_authorized) || (pool_grant && !matches!(to, SpendTier::Free))
+}
+
 /// Whether the route has provably run out of candidates it may still dispatch.
 ///
 /// This answers a question about *dispatchability*, not about money: it reports that no
@@ -369,26 +405,34 @@ pub const fn evidence_authorizes_paid_leg(
 ///
 /// # The rule
 ///
-/// A candidate counts as dispatchable when [`permits_dispatch`] would let it run under
-/// `paid_authorized`. `Free` always counts; `Paid` and `Unknown` count only once spend is
-/// authorized. An empty set returns `false`: a route with nothing to try is a route with
-/// nothing to try, which the caller reports with its own observed failure rather than as
-/// exhaustion. That is stricter than vacuous truth and matches the fork's refusal to read an
-/// empty eligible set as a satisfied claim.
-pub fn all_eligible_spent<'a, I>(remaining: I, paid_authorized: bool) -> bool
+/// A candidate counts as reachable when [`hop_admitted`] would let the hop run: the same
+/// predicate the dispatch gate itself uses, so "there is nothing left" and "this leg may not be
+/// tried" can never contradict each other. `from` is the tier of the failure being left; pass
+/// `None` when no leg has failed yet, which makes every candidate reachable because there is no
+/// transition to refuse.
+///
+/// An empty set returns `false`: a route with nothing to try is a route with nothing to try,
+/// which the caller reports with its own observed failure rather than as exhaustion. That is
+/// stricter than vacuous truth and matches the fork's refusal to read an empty eligible set as a
+/// satisfied claim.
+pub fn all_eligible_spent<'a, I>(
+    remaining: I,
+    from: Option<SpendTier>,
+    paid_authorized: bool,
+    pool_grant: bool,
+) -> bool
 where
     I: IntoIterator<Item = &'a SpendTier>,
 {
     let mut any = false;
     for tier in remaining {
         any = true;
-        if permits_dispatch(*tier, paid_authorized) {
+        if hop_admitted(from, *tier, paid_authorized, pool_grant) {
             return false;
         }
     }
     any
 }
-
 
 // ---------------------------------------------------------------------------------------------
 // Terminal-spend policy, bridged from the fork's pure decision table
@@ -1312,40 +1356,89 @@ mod tests {
         let free = SpendTier::Free;
         let paid = SpendTier::Paid;
         let unknown = SpendTier::Unknown;
+        let no_failure = None;
 
-        // Under no spend authority, a free candidate is still dispatchable.
-        assert!(!all_eligible_spent([&free, &paid], false));
-        // Under no spend authority, nothing left is dispatchable.
-        assert!(all_eligible_spent([&paid, &paid], false));
-        // An undeclared tier is not free, so it does not make a list dispatchable either.
-        assert!(all_eligible_spent([&unknown, &paid], false));
-        // With authority granted, the same all-paid list becomes dispatchable - proof that
-        // this answers "may anything run", not "is a budget spent".
-        assert!(!all_eligible_spent([&paid, &paid], true));
+        // Under no spend authority, a free candidate behind a failed free leg is dispatchable.
+        assert!(!all_eligible_spent(
+            [&free, &paid],
+            Some(free),
+            false,
+            false
+        ));
+        // With no failure to leave, every candidate is reachable: the opening dispatch is not
+        // this function's question, so it must not answer it by refusing.
+        assert!(!all_eligible_spent([&paid], no_failure, false, false));
+        // Nothing left is dispatchable when the only remaining legs are billed and the route
+        // may not spend: `Paid -> Paid` is a second purchase.
+        assert!(all_eligible_spent([&paid, &paid], Some(paid), false, false));
+        // An unpriced leg behind an unpriced failure is reachable -- this is what lets an
+        // all-undeclared deployment fail over, and it is why the strict per-tier rule was wrong.
+        assert!(!all_eligible_spent(
+            [&unknown, &unknown],
+            Some(unknown),
+            false,
+            false
+        ));
+        // A billed leg behind an unpriced failure is not reachable without authority, and the
+        // unpriced leg behind it is -- so the list is not spent, which is the exact case that
+        // used to be truncated.
+        assert!(!all_eligible_spent(
+            [&paid, &unknown],
+            Some(unknown),
+            false,
+            false
+        ));
+        // The pool grant reaches a billed leg without any authority.
+        assert!(!all_eligible_spent([&paid], Some(unknown), false, true));
+        // With authority granted, the all-paid list becomes dispatchable - proof that this
+        // answers "may anything run", not "is a budget spent".
+        assert!(!all_eligible_spent([&paid, &paid], Some(paid), true, false));
         // A free candidate left is dispatchable regardless of authority.
-        assert!(!all_eligible_spent([&free], true));
+        assert!(!all_eligible_spent([&free], Some(paid), true, false));
         // An empty set is not a satisfied claim; the caller reports its own observed failure.
-        assert!(!all_eligible_spent(std::iter::empty(), false));
-        assert!(!all_eligible_spent(std::iter::empty(), true));
+        assert!(!all_eligible_spent(
+            std::iter::empty(),
+            Some(paid),
+            false,
+            false
+        ));
+        assert!(!all_eligible_spent(
+            std::iter::empty(),
+            no_failure,
+            true,
+            false
+        ));
     }
 
     /// The tier vocabulary cannot express exhaustion, and this is the proof it does not try.
     ///
-    /// `permits_dispatch` and `all_eligible_spent` read the same three tiers and must never
-    /// disagree about what they mean: `Paid` and `Unknown` are gated by spend authority, and
-    /// neither is ever read as evidence that a budget is at zero. This case ties the two
-    /// together so a future edit to one cannot silently split them.
+    /// `hop_admitted` and `all_eligible_spent` must never disagree about what they mean. The
+    /// second is the first asked over a list, and this case ties them together across every
+    /// tier, authority and grant combination so a future edit to one cannot silently split
+    /// them -- the split that truncated a route whose refused leg was followed by a reachable
+    /// one.
     #[test]
     fn the_tier_functions_agree_on_every_tier_and_authority() {
-        for tier in [SpendTier::Free, SpendTier::Paid, SpendTier::Unknown] {
-            for authorized in [false, true] {
-                let single_undispatchable = all_eligible_spent([&tier], authorized);
-                let may_run = permits_dispatch(tier, authorized);
-                assert_ne!(
-                    single_undispatchable, may_run,
-                    "a one-candidate route is undispatchable exactly when that candidate may \
-                     not run: tier={tier:?} authorized={authorized}"
-                );
+        for failed in [
+            None,
+            Some(SpendTier::Free),
+            Some(SpendTier::Paid),
+            Some(SpendTier::Unknown),
+        ] {
+            for tier in [SpendTier::Free, SpendTier::Paid, SpendTier::Unknown] {
+                for authorized in [false, true] {
+                    for grant in [false, true] {
+                        let may_run = hop_admitted(failed, tier, authorized, grant);
+                        let single_undispatchable =
+                            all_eligible_spent([&tier], failed, authorized, grant);
+                        assert_ne!(
+                            single_undispatchable, may_run,
+                            "a one-candidate route is undispatchable exactly when that candidate \
+                             may not run: failed={failed:?} tier={tier:?} \
+                             authorized={authorized} grant={grant}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1360,19 +1453,40 @@ mod tests {
         assert!(opening_dispatch_allowed(SpendTier::Unknown, false));
     }
 
-    /// A transition between two legs of the same declared cost class is native's failover, not a
-    /// new spending decision. This is what lets an all-undeclared deployment fail over at all:
-    /// judging every such hop with `permits_dispatch` refused every peer, so a route that had
-    /// simply not priced its targets yet could never reach a second candidate.
+    /// Moving between two legs that are not declared billed is native's failover, not a new
+    /// spending decision. This is what lets an all-undeclared deployment fail over at all:
+    /// judging every such hop with `permits_dispatch` refused every peer, because `Unknown` never
+    /// satisfies it without authority and a failure on an `Unknown` leg latches none.
     #[test]
-    fn a_transition_within_one_cost_class_never_escalates() {
-        for tier in [SpendTier::Free, SpendTier::Unknown, SpendTier::Paid] {
-            assert!(!transition_escalates(Some(tier), tier), "{tier:?} -> {tier:?}");
-        }
-        // Unknown and Paid are the same class: neither is proven free, so moving between them
-        // is not the free-to-metered escalation the rule exists to refuse.
-        assert!(!transition_escalates(Some(SpendTier::Unknown), SpendTier::Paid));
-        assert!(!transition_escalates(Some(SpendTier::Paid), SpendTier::Unknown));
+    fn a_transition_between_unbilled_legs_never_escalates() {
+        assert!(!transition_escalates(
+            Some(SpendTier::Unknown),
+            SpendTier::Unknown
+        ));
+        assert!(!transition_escalates(
+            Some(SpendTier::Free),
+            SpendTier::Free
+        ));
+        // Leaving a paid leg claims nothing further: the money was committed at the leg that
+        // failed, and the next leg is not declared billed.
+        assert!(!transition_escalates(
+            Some(SpendTier::Paid),
+            SpendTier::Unknown
+        ));
+    }
+
+    /// Landing on a leg the deployment declared billed is always a purchase, whichever leg it
+    /// is leaving. `Paid -> Paid` is included deliberately: a second billed call is a second
+    /// purchase, and treating it as a continuation is what would let a paid pool with an absent
+    /// or explicitly-declined grant walk its whole candidate list.
+    #[test]
+    fn landing_on_a_billed_leg_is_always_a_purchase() {
+        assert!(transition_escalates(
+            Some(SpendTier::Unknown),
+            SpendTier::Paid
+        ));
+        assert!(transition_escalates(Some(SpendTier::Free), SpendTier::Paid));
+        assert!(transition_escalates(Some(SpendTier::Paid), SpendTier::Paid));
     }
 
     /// No failure yet means no transition to judge: the opening dispatch is `opening_dispatch_allowed`'s

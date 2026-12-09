@@ -393,9 +393,9 @@ async fn call_first_available<'a>(
     // The declared tier of the leg that produced `last_error`.
     //
     // A transition is judged against the leg the route is leaving, not against the route in
-    // the abstract. Two undeclared peers are the same cost class and native's failover rule
-    // governs between them; a declared-free peer followed by an undeclared one is an
-    // escalation, because the undeclared leg has not been shown to be free either.
+    // the abstract. Two undeclared peers are both unpriced, so native's failover rule governs
+    // between them; a declared-free peer followed by one not shown to be free is an escalation,
+    // because that is what the free-first promise forbids.
     let mut failed_tier: Option<crate::economic::SpendTier> = None;
     // The route's declared authorization to spend on its own pool.
     //
@@ -433,13 +433,18 @@ async fn call_first_available<'a>(
             .any(|later| clients.spend_tier(later) == crate::economic::SpendTier::Free);
         // A declared pool grant covers every peer of this pool that is not declared free.
         //
-        // `Paid` and `Unknown` both qualify, and for the same reason: the deployment stated
-        // that this pool's members are mutually substitutable, so a failure on one is a reason
-        // to try the next. The grant is the authority here; the shape of the pool is not. An
-        // undeclared tier is included because the opposite rule would leave an unpriced pool
-        // permanently unable to fail over, and pricing is a separate declaration the
-        // deployment may simply not have made yet - refusing on that ground would turn a
-        // missing cost field into a second, unstated authorization requirement.
+        // `Paid` and `Unknown` both qualify: the deployment stated that this pool's members are
+        // mutually substitutable, so a failure on one is a reason to try the next, including the
+        // billed ones. The grant is the authority here and the shape of the pool is not -- it is
+        // what a route declares when it accepts paying in order to fail over. An undeclared tier
+        // is covered because a loaded grant describes a pool whose members the deployment is
+        // willing to keep calling, and a member whose price it never wrote down is not thereby
+        // excluded from its own pool.
+        //
+        // The grant is what makes `declared_pool` (every peer `paid`) advance. Without it those
+        // peers are reachable only by a free leg's affirmative exhaustion, so an absent or
+        // explicitly-declined grant stops the walk -- which is the behaviour a false grant must
+        // have.
         //
         // A `Free` peer is excluded because dispatching it needs no authority at all: it is
         // already reachable, so an intervening paid member must not buy its way past it.
@@ -447,22 +452,33 @@ async fn call_first_available<'a>(
         // always describes a pool with no cheaper leg left untried.
         //
         // The opening dispatch's free-first rule is decided above and is not relaxed here.
-        // A transition may only ever cost *more* than the leg it leaves. Between two legs of the
-        // same declared cost class nothing has escalated, so native's own failover rule decides --
-        // that is what makes an all-undeclared deployment able to fail over at all. From a
-        // declared-free leg nothing may be inferred about a later leg that is not also declared
-        // free, so that transition is an escalation and needs the authority a free leg's
-        // affirmative exhaustion would have supplied.
+        // A transition is a new spending decision only when it lands on a leg the deployment
+        // declared billed, or when it leaves a declared-free leg for one not shown to be free.
+        // Everything else is native's failover rule, and that is deliberate: an undeclared tier
+        // is *unpriced*, not metered, so moving between two such legs introduces no spending
+        // claim at all. Reading `Unknown` as billed instead would refuse every peer of an
+        // all-undeclared deployment, because a failure on an `Unknown` leg can never latch the
+        // authority that would admit the next one -- and the live configuration is exactly that
+        // shape. `Paid -> Paid` is a purchase, which is what keeps a paid pool from walking past
+        // an absent or declined grant.
         //
         // Authority defeats escalation, which is the point of latching it: once a free leg's
         // affirmative exhaustion established that the free budget is gone, the transition it
-        // authorizes is exactly the escalation being judged. `grant_covers` is the deployment's
-        // own statement about its pool and defeats the check the same way.
-        let escalates = crate::economic::transition_escalates(failed_tier, tier)
-            && !crate::economic::permits_dispatch(tier, paid_authorized);
-        let grant_covers = pool_spend_authorized && tier != crate::economic::SpendTier::Free;
+        // authorizes is exactly the escalation being judged. The route's own pool declaration
+        // defeats the check the same way.
+        //
+        // `hop_admitted` is the same function `all_eligible_spent` uses below, deliberately:
+        // "this leg may not be tried" and "there is nothing left to try" are one question asked
+        // twice, and answering them with different rules is what truncated a route whose
+        // refused leg was followed by a reachable one.
+        let hop_ok = crate::economic::hop_admitted(
+            failed_tier,
+            tier,
+            paid_authorized,
+            pool_spend_authorized,
+        );
         if !crate::economic::opening_dispatch_allowed(tier, cheaper_behind)
-            || (last_error.is_some() && escalates && !grant_covers)
+            || (last_error.is_some() && !hop_ok)
         {
             // The all-eligible-domain rule, and the reason it is consulted here rather than
             // after the loop. "Trying a later candidate" is only true if one exists that this
@@ -489,7 +505,9 @@ async fn call_first_available<'a>(
                 );
             } else if crate::economic::all_eligible_spent(
                 std::iter::once(&tier).chain(remaining.iter()),
+                failed_tier,
                 paid_authorized,
+                pool_spend_authorized,
             ) {
                 // Nothing left to try at all: the route has observed a failure and every
                 // candidate behind this one is undispatchable under the current authority.

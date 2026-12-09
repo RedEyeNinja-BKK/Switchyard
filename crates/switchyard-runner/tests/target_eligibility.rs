@@ -42,14 +42,8 @@ fn config(endpoint: &str, algorithm: &str, policy: &str) -> String {
     ]
     .into_iter()
     .map(|(name, id, labels)| {
-        // Every target is a loopback `wiremock`, so the fixture declares what is true of it: it
-        // costs nothing to call. Without the declaration the tier is `Unknown`, which
-        // `permits_dispatch` admits only once the request has established authority to spend.
-        // The fallback assertions below turn on a 503 from one leg followed by a dispatch to the
-        // next, and a 503 establishes no such authority -- so an undeclared tier would refuse
-        // the fallback at admission for a cost reason unrelated to the routing under test.
         format!(
-            "[targets.{name}]\nid = {id:?}\nllm_client = \"primary\"\nspend_tier = \"free\"\nlabels = {}\n",
+            "[targets.{name}]\nid = {id:?}\nllm_client = \"primary\"\nlabels = {}\n",
             json!(labels)
         )
     })

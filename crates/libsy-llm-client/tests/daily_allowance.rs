@@ -68,6 +68,7 @@ fn client_for(
         stream_idle_timeout: None,
         allowance,
         pacing: None,
+        tool_signature_placeholder: None,
     };
     Ok(TranslatingLlmClient::new(&[ModelConfig::new(
         "gpt",

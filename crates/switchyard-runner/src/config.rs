@@ -1077,6 +1077,23 @@ impl DeploymentConfig {
                     "route {route_name} context_window must be greater than zero"
                 )));
             }
+            // A per-request ceiling above a target's whole minute budget can never be
+            // admitted, so the pair is refused where both are in scope rather than left
+            // to fail at dispatch on a 429 the declaration already predicted.
+            if let Some(ceiling) = config.context_window {
+                let ceiling = u64::from(ceiling);
+                for (target_name, target) in &config.targets {
+                    if let Some(limit) = target.input_tokens_per_minute {
+                        if ceiling > limit {
+                            return Err(RunnerError::configuration(format!(
+                                "route {route_name} context_window {ceiling} exceeds target \
+                                 {target_name} input_tokens_per_minute {limit}; a single \
+                                 request larger than the window can never be admitted"
+                            )));
+                        }
+                    }
+                }
+            }
             let (algorithm, models) = config
                 .algorithm
                 .build_with_runtime_models(route_name, &targets)
@@ -1190,7 +1207,7 @@ impl DeploymentConfig {
             // are claims about the *primary* pool, so validating them needs the primary model set
             // and not the terminal lane's.
             let primary_models = standard
-                .models()
+                .models
                 .models_for(&switchyard_protocol::Category::Any)
                 .to_vec();
             // Judges are included so a judge answer maps to its provider model too.
@@ -2290,21 +2307,9 @@ impl DeploymentConfig {
                     )));
                 }
             }
-            if let Some(limit) = target.input_tokens_per_minute {
-                // A declared per-request ceiling above the whole minute's budget can never
-                // be admitted, so the pair is refused rather than silently narrowed.
-                // The advertised window belongs to the route, not to one target, so the
-                // ceiling is read from the route that owns this target.
-                if let Some(ceiling) = self.context_window {
-                    if u64::from(ceiling) > limit {
-                        return Err(RunnerError::configuration(format!(
-                            "route context_window {ceiling} for target {target_name} exceeds its \
-                             input_tokens_per_minute {limit}; a single request larger than \
-                             the window can never be admitted"
-                        )));
-                    }
-                }
-            }
+            // The per-request ceiling a target's minute budget is judged against is the
+            // route's advertised window, and this loop runs on the deployment that holds
+            // every route, so the comparison is made where each route is validated.
             let group = self.allowance_group(target);
             let key = self.allowance_key(target, &group);
             let rpm = target.requests_per_minute.unwrap_or(0);

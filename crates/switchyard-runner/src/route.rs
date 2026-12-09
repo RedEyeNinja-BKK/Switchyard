@@ -122,7 +122,10 @@ pub(crate) struct ExecutionLane {
     clients: ClientRouter,
     anthropic_auxiliary_target: Option<AuxiliaryTarget>,
     responses_auxiliary_target: Option<AuxiliaryTarget>,
-    models: Arc<RuntimeModels>,
+    // Read by the configuration builder, which needs the primary pool's model set before
+    // the lane is moved into its route: the terminal tiers' declared domains are claims
+    // about that pool, so validating them cannot use the terminal lane's models.
+    pub(crate) models: Arc<RuntimeModels>,
 }
 
 impl ExecutionLane {

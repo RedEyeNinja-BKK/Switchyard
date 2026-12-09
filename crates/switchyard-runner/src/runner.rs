@@ -22,6 +22,35 @@ pub struct Runner {
     fallback_base_url: Option<String>,
     provider_api_keys: Vec<String>,
     model_properties_probes: BTreeMap<ModelId, ModelPropertiesProbe>,
+    /// Specialized capability surfaces, keyed by the public id callers request.
+    ///
+    /// Resolved at load, not looked up per request: an unresolvable capability is dropped
+    /// during resolution, so an id that survives to here is one the deployment can actually
+    /// serve. Empty is the correct state for a deployment that declares no `[capabilities]`.
+    capabilities: BTreeMap<String, crate::capability::ResolvedCapability>,
+    /// Decision targets resolved at load and keyed by their configured name.
+    ///
+    /// A route references decision targets by name for its judges; this map is what lets the
+    /// same target be called **directly**, as its own lane, without inventing a route that
+    /// exists only to reach it. Keyed by the configured target name, which is the name the
+    /// deployment already uses.
+    decision_lanes: BTreeMap<String, DecisionLane>,
+}
+
+/// One addressable decision lane.
+///
+/// A decision lane is one model on one client, called once with a typed request. It is not a
+/// route: there is nothing to select between, so there is no algorithm, no candidate list and
+/// no fallback ordering. A caller that wants selection uses `/v1/decision`; a caller that
+/// knows which judge it wants uses this.
+#[derive(Clone)]
+pub struct DecisionLane {
+    /// Configured target name, as the deployment declared it.
+    pub name: String,
+    /// Provider-side model this lane calls.
+    pub model: ModelId,
+    /// Fully built client for that model, already translating the wire.
+    pub client: Arc<dyn switchyard_protocol::RoutedDecisionClient>,
 }
 
 /// Borrowed model metadata returned while listing routes.
@@ -78,6 +107,8 @@ impl Runner {
             fallback_base_url: None,
             provider_api_keys: Vec::new(),
             model_properties_probes: BTreeMap::new(),
+            capabilities: BTreeMap::new(),
+            decision_lanes: BTreeMap::new(),
         }
     }
 
@@ -104,6 +135,52 @@ impl Runner {
     ) -> Self {
         self.model_properties_probes = probes;
         self
+    }
+
+    /// Registers the resolved specialized capability surfaces.
+    ///
+    /// Takes already-resolved capabilities rather than configuration: resolution is where a
+    /// capability without a servable client is dropped and where budgets are attached, and
+    /// doing that here would put a second, subtly different resolver on the serving path.
+    /// Registers decision targets that may be called directly by name.
+    pub fn with_decision_lanes(mut self, lanes: BTreeMap<String, DecisionLane>) -> Self {
+        self.decision_lanes = lanes;
+        self
+    }
+
+    /// Resolves a named decision lane.
+    ///
+    /// `None` means this deployment does not expose that lane by name. Returning an empty
+    /// response would claim an answer nobody produced.
+    pub fn decision_lane(&self, name: &str) -> Option<&DecisionLane> {
+        self.decision_lanes.get(name)
+    }
+
+    /// Names of the decision lanes exposed for direct use, sorted for a stable listing.
+    pub fn decision_lane_names(&self) -> impl Iterator<Item = &str> {
+        self.decision_lanes.keys().map(String::as_str)
+    }
+
+    pub fn with_capabilities(
+        mut self,
+        capabilities: BTreeMap<String, crate::capability::ResolvedCapability>,
+    ) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    /// Resolves a caller-requested capability by its public id.
+    ///
+    /// `None` means this deployment does not serve that id. It is not an empty capability:
+    /// answering an unsupported id with an empty result would claim a value space the
+    /// deployment cannot actually produce.
+    pub fn capability(&self, id: &str) -> Option<&crate::capability::ResolvedCapability> {
+        self.capabilities.get(id)
+    }
+
+    /// Every exposed capability, for advertising on the listing surface.
+    pub fn capabilities(&self) -> &BTreeMap<String, crate::capability::ResolvedCapability> {
+        &self.capabilities
     }
 
     /// Returns the route registered for a model.

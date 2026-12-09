@@ -1,0 +1,896 @@
+# Capability sections copied verbatim from
+# routes.production-native-candidate-20261209.toml (the translated
+# production candidate), for the in-tree test that proves the native
+# capability schema loads and resolves the real declarations.
+# Only [capability_clients.*] and [capabilities.*] are included; the
+# route, target, composite and decision sections are not capability
+# schema and live in the candidate itself.
+
+[capability_clients.embedding-local]
+format = "openai_embeddings"
+base_url = "https://reninja.tailc8ef7b.ts.net:8448"
+model = "Qwen3-Embedding-0.6B"
+
+# Free embedding lane on the GLOBAL credential. Nemotron's free embed model is not
+# listed in /api/v1/models (it is an alpha/programme model) but answers on the
+# standard embeddings wire. Verified 2026-11-11 on both credentials: 4096 dims,
+# L2-normalised, byte-identical vectors across credentials (cosine 1.000000).
+# The contract is nevertheless named for THIS lane: config requires every
+# embedding contract to belong to exactly one client, and this client holds the
+# global credential, which has its own free-tier cap. Vectors are comparable
+# with ST_Embed's, so a consumer may reuse an index across the two.
+[capability_clients.embedding-free-nemotron]
+privacy = "third_party_free"
+format = "openai_embeddings"
+base_url = "https://openrouter.ai/api"
+model = "nvidia/nemotron-3.5-embed-8b:free"
+api_key_env = "SWITCHYARD_OPENROUTER_API_KEY"
+timeout_seconds = 120
+
+[capability_clients.reranker-local]
+format = "cohere_jina_rerank"
+base_url = "https://reninja.tailc8ef7b.ts.net:8449"
+model = "qwen3-reranker-0.6b-q8_0"
+timeout_seconds = 120
+
+# Free rerank lane on the GLOBAL credential. Same model family as Stephen's
+# ST_Rerank and the same scores cross-credential; measured 0.85s for 20 documents
+# where smartlocal-rerank took 11.0s.
+[capability_clients.reranker-free]
+privacy = "third_party_free"
+format = "cohere_jina_rerank"
+base_url = "https://openrouter.ai/api"
+model = "nvidia/nemotron-3.5-rerank-8b:free"
+api_key_env = "SWITCHYARD_OPENROUTER_API_KEY"
+timeout_seconds = 120
+
+# Google's own embedding model, on the GEMINI credential. This ADAPTER sends one content
+# per request: model named in the path, key presented as x-goog-api-key. A batch is a
+# bounded fan-out of single-input calls, so max_batch below is a call budget rather than a
+# payload limit.
+#
+# Google's API does have bulk forms — synchronous `:batchEmbedContents` (a `requests`
+# array) and an asynchronous Batch API. Neither is used here: their entitlement on this
+# Free project and their response shapes are unqualified, and a fan-out that already
+# preserves input order does not need a second, unproven wire. That is a decision about
+# this adapter, not a statement about what Google supports.
+#
+# No task_type is declared, which asks for the model's generic space. RETRIEVAL_DOCUMENT
+# and RETRIEVAL_QUERY each produce a DIFFERENT space, so either would need its own
+# capability id and its own contract rather than being switched underneath this one.
+#
+# Quota: 100 RPM / 30,000 input TPM / 1,000 RPD are the owner's Free-tier LIMITS for this
+# physical model, taken from the owner's AI Studio record and recorded in
+# docs/evidence/gemini-r3/2026-11-21/OWNER-CONTROLLING-ALL-FREE-CAPABILITIES.md (the 26-row
+# table, columns RPM / input TPM / RPD). They are enforced per physical call.
+#
+# Those denominators are rate CEILINGS for the account, project and tier at capture, not
+# remaining allowance, and this deployment's own counter is not a provider balance: the
+# ledger records what this process spent today, which is a lower bound on what the project
+# spent. They are also project- and model-scoped, so 1,000 is not a share of one combined
+# daily pool shared with the chat models. Minute and day counters are keyed on (quota group,
+# physical model) and charged once per physical call, so a 16-input batch spends 16 of the
+# day's 1,000.
+[capability_clients.embedding-google]
+format = "google_embed_content"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-embedding-001"
+api_key_env = "SWITCHYARD_GEMINI_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free"
+requests_per_minute = 100
+input_tokens_per_minute = 30000
+daily_request_limit = 1000
+
+# The Embedding 2 client. Its own counters, independent of 001 — two different physical
+# models on one project, so two counters, not one shared pool.
+#
+# HELD at load until the project-key path and the authenticated response shape are
+# qualified (see the capability block below). Held still validates this client, and the
+# budgets are declared now because a held lane that becomes serving must not become
+# serving with an invented quota. Nothing can dispatch while the capability is held, so
+# these limits cost nothing until qualification removes the hold.
+#
+# QUALIFIED 2026-11-22: the hold is lifted for text after four authenticated calls.
+#
+# Quota: the same owner-recorded limits as 001 — 100 RPM / 30,000 input TPM / 1,000 RPD —
+# with the same caveat: rate ceilings at capture, not remaining allowance, and this
+# deployment's counter is a local ledger rather than a provider balance.
+[capability_clients.embedding-google2]
+format = "google_embed_content_v2"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-embedding-2"
+api_key_env = "SWITCHYARD_GEMINI_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free"
+requests_per_minute = 100
+input_tokens_per_minute = 30000
+daily_request_limit = 1000
+
+[capabilities.smartlocal-embedding]
+id = "smartlocal-embedding"
+target = "embedding-local"
+contract = "local-embedding-space:v1"
+dimensions = 1024
+normalization = "L2"
+max_batch = 64
+
+# Replaces the retired 1024-dim free embedding lane (its upstream
+# liquid/lfm-2.5-embedding-350m:free model is no longer in the catalogue and no
+# consumer referenced the lane).
+[capabilities.smartfree-embedding]
+id = "smartfree-embedding"
+target = "embedding-free-nemotron"
+contract = "openrouter-embedding-space:nemotron3.5-embed8b-v1"
+dimensions = 4096
+normalization = "L2"
+max_batch = 64
+
+[capabilities.smartlocal-rerank]
+id = "smartlocal-rerank"
+target = "reranker-local"
+max_candidates = 64
+top_n = 64
+max_doc_chars = 1024
+max_query_chars = 512
+
+[capabilities.smartfree-rerank]
+id = "smartfree-rerank"
+target = "reranker-free"
+max_candidates = 64
+top_n = 64
+max_doc_chars = 1024
+max_query_chars = 512
+
+# Published figures for the architecture, measured for the value space: gemini-embedding-001
+# declares 3,072 output dimensions and a 2,048-token input limit. Both are declared so the
+# surface refuses an input past the limit instead of truncating it.
+#
+# `normalization = "L2"` is now MEASURED, not assumed: the qualification call on
+# 2026-11-22 returned 3,072 finite values with an L2 norm of 1.000000, so the surface
+# verifies that property on every response instead of leaving it an unproven claim.
+[capabilities.gemini-embedding]
+id = "gemini-embedding"
+target = "embedding-google"
+contract = "google-embedding-space:gemini-embedding-001-v1"
+dimensions = 3072
+normalization = "L2"
+max_batch = 16
+max_input_tokens = 2048
+
+# Embedding 2 is a different codec and a different value space, not a newer version of the
+# lane above: width is a request field here, a task travels as a text prefix instead of
+# task_type, and vectors are not comparable with 001 or with the 1024-dim Qwen index.
+#
+# QUALIFIED 2026-11-22 on the project key, text only, four physical `:embedContent` calls:
+# one single-input call with `output_dimensionality: 3072` and one caller batch of two
+# inputs that fanned out to two calls. Every response was an authenticated 2xx with
+# `embedding.values` of exactly 3,072 finite numbers and L2 norm 1.000000, and the two
+# batch vectors were distinct and in input order. The hold has been lifted for TEXT ONLY.
+#
+# Still unqualified and therefore unclaimed: `:batchEmbedContents` (the codec uses bounded
+# fan-out instead), media carriers (image/audio/video/PDF would need their own evidence),
+# and any width other than 3,072 (a narrower lane would be a separate capability id with
+# its own contract, because vectors of different widths cannot share an index).
+#
+# Text only. This codec sends content.parts[].text and nothing else; it does not accept
+# images, audio, video or PDF, and nothing here should be read as claiming that it does.
+[capabilities.gemini-embedding-2]
+id = "gemini-embedding-2"
+target = "embedding-google2"
+contract = "google-embedding-space:gemini-embedding-2-v1"
+dimensions = 3072
+normalization = "L2"
+max_batch = 8
+max_input_tokens = 8192
+
+# =====================================================================
+# GOOGLE SPEECH (TTS) AND TRANSCRIPTION — native typed lanes
+# =====================================================================
+# These are not chat lanes with a different output type. A speech lane sends text plus a
+# voice and receives one raw-PCM blob; a transcription lane sends a typed audio payload and
+# receives text. Each carries its own budget, scoped per physical model.
+#
+# QUALIFIED 2026-11-22, one authenticated call per lane against the live API: all four speech
+# lanes answered 200 with a RIFF/WAVE container reported at 24 kHz and voice Kore, and the
+# transcription lane answered 200 with the spoken sentence returned exactly. The four speech
+# bodies were 182,444–201,672 bytes and the transcription measured 3.931 s for a 188,730-byte
+# container, which is the same duration the headers imply to the millisecond — the container
+# written here and the container measured there agree. What that establishes is that each
+# wire works end to end. It does not establish output quality, latency distribution, a
+# provider limit, or that these four engines sound alike.
+#
+# The four TTS models each carry 3 RPM / 10,000 input TPM / 10 RPD and the transcription
+# model 3 RPM / 10,000 input TPM / 25 RPD. Those are the owner's Free-tier limits for these
+# physical models, from the same 26-row table
+# (docs/evidence/gemini-r3/2026-11-21/OWNER-CONTROLLING-ALL-FREE-CAPABILITIES.md), enforced
+# per physical call. They are rate ceilings at capture, not remaining allowance. One call per
+# model proved nothing about where the ceilings actually bite — no lane reached its per-minute
+# or per-day bound — so the enforcement is real but its headroom is unmeasured.
+#
+# Held is inventory, never a fallback: a request naming an unqualified lane is refused locally
+# with zero Google egress, and no request may be answered from a chat model instead.
+#
+# `audio_format = "wav"` means: the engine returns PCM, and this surface writes the RIFF
+# header itself. `pcm` returns the same samples bare. A compressed container is refused
+# rather than mislabelled, because this deployment ships no encoder.
+[capability_clients.speech-2-5-flash]
+format = "google_speech"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-2.5-flash-preview-tts"
+api_key_env = "SWITCHYARD_GEMINI_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free"
+requests_per_minute = 3
+input_tokens_per_minute = 10000
+daily_request_limit = 10
+
+[capability_clients.speech-3-1-flash]
+format = "google_speech"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.1-flash-tts-preview"
+api_key_env = "SWITCHYARD_GEMINI_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free"
+requests_per_minute = 3
+input_tokens_per_minute = 10000
+daily_request_limit = 10
+
+[capability_clients.speech-3-8-flash-lite]
+format = "google_speech"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.8-flash-lite-tts"
+api_key_env = "SWITCHYARD_GEMINI_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free"
+requests_per_minute = 3
+input_tokens_per_minute = 10000
+daily_request_limit = 10
+
+[capability_clients.speech-3-8-flash]
+format = "google_speech"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.8-flash-tts"
+api_key_env = "SWITCHYARD_GEMINI_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free"
+requests_per_minute = 3
+input_tokens_per_minute = 10000
+daily_request_limit = 10
+
+[capability_clients.transcribe-3-5]
+format = "google_transcribe"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.5-transcribe"
+api_key_env = "SWITCHYARD_GEMINI_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free"
+requests_per_minute = 3
+input_tokens_per_minute = 10000
+daily_request_limit = 25
+
+# One capability per physical model, so a caller chooses the model and each budget stays
+# attached to the model that spends it.
+#
+# No `contract` is declared. A contract exists to say that two outputs are comparable — that
+# is what it means for an embedding space — and audio from four different engines is not a
+# shared space. The audio's measurable properties are declared instead, per capability:
+# audio_format and audio_sample_rate, which the surface enforces on the response rather than
+# asking the caller to trust them. Declaring a shared contract here would have claimed
+# comparability that nothing verifies, and the loader's own uniqueness rule refused it
+# outright, which is the right answer.
+[capabilities.gemini-tts-2-5-flash]
+id = "gemini-tts-2.5-flash"
+target = "speech-2-5-flash"
+voice = "Kore"
+audio_format = "wav"
+audio_sample_rate = 24000
+max_input_tokens = 8192
+
+[capabilities.gemini-tts-3-1-flash]
+id = "gemini-tts-3.1-flash"
+target = "speech-3-1-flash"
+voice = "Kore"
+audio_format = "wav"
+audio_sample_rate = 24000
+max_input_tokens = 8192
+
+[capabilities.gemini-tts-3-8-flash-lite]
+id = "gemini-tts-3.8-flash-lite"
+target = "speech-3-8-flash-lite"
+voice = "Kore"
+audio_format = "wav"
+audio_sample_rate = 24000
+max_input_tokens = 8192
+
+[capabilities.gemini-tts-3-8-flash]
+id = "gemini-tts-3.8-flash"
+target = "speech-3-8-flash"
+voice = "Kore"
+audio_format = "wav"
+audio_sample_rate = 24000
+max_input_tokens = 8192
+
+# ---- Stephen-scoped Google text-to-speech -------------------------------
+# One lane per physical model, on Stephen's own AI Studio key
+# (SWITCHYARD_GEMINI_STEPHEN_API_KEY). The owner's four speech lanes above keep
+# SWITCHYARD_GEMINI_API_KEY and their own counters. These four carry a distinct
+# quota_group so that neither account's spend is charged against the other's daily
+# ceiling: the counter is keyed by (quota_group, model), and both the key and the
+# project behind it are different here.
+#
+# All four models are declared, including the one that answered HTTP 503 ("high
+# demand") during qualification. A transient capacity refusal is not a capability
+# fact, so it does not remove a model from the fleet. The refusal is handled at call
+# time instead: the caller asks for another speech capability with the same output
+# contract, rather than the model being retired from the manifest.
+#
+# MEASURED 2026-11-28, direct generateContent with this key, one call per model:
+#   gemini-2.5-flash-preview-tts   audio/L16;codec=pcm;rate=24000        182,926 B
+#   gemini-3.1-flash-tts-preview   audio/l16; rate=24000; channels=1     201,600 B
+#   gemini-3.8-flash-tts           audio/wav, 1 ch, 24 kHz, 16-bit        208,828 B
+#   gemini-3.8-flash-lite-tts      HTTP 503 (transient; not retested yet)
+#
+# Same surface contract as the owner lanes: the engine returns PCM and this surface
+# writes the RIFF header for `wav`; `pcm` returns the samples bare. Voice is Kore by
+# default and the caller may name another Google voice; the rate is the engine's own
+# 24 kHz and the surface never resamples.
+[capability_clients.speech-stephen-2-5-flash]
+format = "google_speech"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-2.5-flash-preview-tts"
+api_key_env = "SWITCHYARD_GEMINI_STEPHEN_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free-stephen"
+requests_per_minute = 3
+input_tokens_per_minute = 10000
+daily_request_limit = 10
+
+[capability_clients.speech-stephen-3-1-flash]
+format = "google_speech"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.1-flash-tts-preview"
+api_key_env = "SWITCHYARD_GEMINI_STEPHEN_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free-stephen"
+requests_per_minute = 3
+input_tokens_per_minute = 10000
+daily_request_limit = 10
+
+[capability_clients.speech-stephen-3-8-flash-lite]
+format = "google_speech"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.8-flash-lite-tts"
+api_key_env = "SWITCHYARD_GEMINI_STEPHEN_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free-stephen"
+requests_per_minute = 3
+input_tokens_per_minute = 10000
+daily_request_limit = 10
+
+[capability_clients.speech-stephen-3-8-flash]
+format = "google_speech"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.8-flash-tts"
+api_key_env = "SWITCHYARD_GEMINI_STEPHEN_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free-stephen"
+requests_per_minute = 3
+input_tokens_per_minute = 10000
+daily_request_limit = 10
+
+[capabilities.stephen-gemini-tts-2-5-flash]
+id = "stephen-gemini-tts-2.5-flash"
+target = "speech-stephen-2-5-flash"
+voice = "Kore"
+audio_format = "wav"
+audio_sample_rate = 24000
+max_input_tokens = 8192
+
+[capabilities.stephen-gemini-tts-3-1-flash]
+id = "stephen-gemini-tts-3.1-flash"
+target = "speech-stephen-3-1-flash"
+voice = "Kore"
+audio_format = "wav"
+audio_sample_rate = 24000
+max_input_tokens = 8192
+
+[capabilities.stephen-gemini-tts-3-8-flash-lite]
+id = "stephen-gemini-tts-3.8-flash-lite"
+target = "speech-stephen-3-8-flash-lite"
+voice = "Kore"
+audio_format = "wav"
+audio_sample_rate = 24000
+max_input_tokens = 8192
+
+[capabilities.stephen-gemini-tts-3-8-flash]
+id = "stephen-gemini-tts-3.8-flash"
+target = "speech-stephen-3-8-flash"
+voice = "Kore"
+audio_format = "wav"
+audio_sample_rate = 24000
+max_input_tokens = 8192
+
+# `audio/wav` only, and 300 seconds: the duration bound is what spends the 10,000-token
+# minute window at the 32-input-tokens-per-second conversion this deployment assumes
+# (300 s x 32 = 9,600 tokens). That conversion is an assumption, not a measurement —
+# if the provider charges audio differently, the duration bound is what would have to
+# change with it. max_audio_bytes is the inline request ceiling; 15 MiB of raw audio stays
+# inside Google's 20 MB inline request cap once base64 inflates it by four thirds.
+# Omitted deliberately: a declared max_input_tokens, because the enforced token bound here
+# is duration, not bytes.
+[capabilities.gemini-transcribe]
+id = "gemini-transcribe"
+target = "transcribe-3-5"
+task_prefix = "Transcribe this recording verbatim."
+max_audio_seconds = 300
+max_audio_bytes = 15728640
+
+# =====================================================================
+# GOOGLE LIVE — BidiGenerateContent over WebSocket (stateful sessions)
+# =====================================================================
+# All six Live variants speak Google's stateful BidiGenerateContent WebSocket
+# protocol (wss://generativelanguage.googleapis.com/ws/...BidiGenerateContent).
+# The first frame is a BidiGenerateContentSetup built from the capability
+# declaration; the caller never supplies one. "Unlimited" RPM/RPD means no finite
+# provider limit displayed for this project — not infinite concurrency, duration,
+# or sessions. Local bounded resource control is applied separately per owner
+# instruction: concurrent sessions, handshake deadline, buffer/frames, audio sizes
+# and backpressure are bounded at this surface.
+#
+# Model-specific setup (response modalities, system instruction, thinking control)
+# is declared per capability so the caller cannot change the session shape. The
+# thinking control differs by family and is NOT interchangeable: Gemini 2.5 takes
+# generationConfig.thinkingConfig.thinkingBudget, Gemini 3.x rejects thinkingBudget
+# (close 1007 "Thinking budget is not supported for this model") and takes
+# thinkingLevel instead. The Google API key travels only in the upstream WebSocket
+# URL's `key=` query parameter; it is never rendered into client-visible frames or
+# logs.
+#
+# MEASURED 2026-11-22 (direct BidiGenerateContent, one setup per variant). Google
+# delivers JSON in BINARY WebSocket frames; a client must decode them as UTF-8.
+#   gemini-3.5-live-translate-preview   [TEXT]                        setupComplete
+#   gemini-3.5-transcribe-live          [TEXT]                        setupComplete
+#   gemini-3.8-live                     [AUDIO]                       setupComplete + audio + outputTranscription
+#                                       [TEXT] / [AUDIO,TEXT] / thinkingBudget -> close 1007
+#   gemini-3.8-live-extended-thinking   [AUDIO] + thinkingLevel HIGH  setupComplete + audio + outputTranscription
+#                                       thinkingLevel MINIMAL         -> close 1007 (level not published)
+#                                       thinkingBudget                 -> close 1007
+#   gemini-2.5-flash-native-audio-latest [AUDIO]                      setupComplete + audio
+#   gemini-3.1-flash-live-preview       [AUDIO]                       setupComplete + audio
+#                                       [TEXT] / [AUDIO,TEXT]         -> close 1007
+
+# --- Resolved IDs: qualified model IDs, serving ---
+# Gemini 3.5 Live Translate — owner-qualified ID, unlimited RPD, 20,000 input TPM.
+[capability_clients.live-3-5-translate]
+format = "google_live"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.5-live-translate-preview"
+api_key_env = "SWITCHYARD_GEMINI_API_KEY"
+timeout_seconds = 300
+
+[capabilities.gemini-live-3-5-translate]
+id = "gemini-live-3-5-translate"
+target = "live-3-5-translate"
+response_modalities = ["TEXT"]
+system_instruction = "You translate between languages. Respond only with the translation."
+thinking_budget = 0
+
+# Gemini 3.5 Transcribe Live — owner-qualified ID, unlimited RPD, 20,000 input TPM.
+[capability_clients.live-3-5-transcribe]
+format = "google_live"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.5-transcribe-live"
+api_key_env = "SWITCHYARD_GEMINI_API_KEY"
+timeout_seconds = 300
+
+[capabilities.gemini-live-3-5-transcribe]
+id = "gemini-live-3-5-transcribe"
+target = "live-3-5-transcribe"
+response_modalities = ["TEXT"]
+system_instruction = "Transcribe the audio verbatim."
+
+# Gemini 3.8 Live — owner-qualified ID, unlimited RPD, 65,000 input TPM.
+[capability_clients.live-3-8-flash]
+format = "google_live"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.8-live"
+api_key_env = "SWITCHYARD_GEMINI_API_KEY"
+timeout_seconds = 300
+
+[capabilities.gemini-live-3-8-flash]
+id = "gemini-live-3-8-flash"
+target = "live-3-8-flash"
+response_modalities = ["AUDIO"]
+system_instruction = "You are a helpful, live conversational assistant."
+
+# Gemini 3.8 Live Extended Thinking — owner-qualified ID, unlimited RPD, 65,000 input TPM.
+[capability_clients.live-3-8-flash-extended-thinking]
+format = "google_live"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.8-live-extended-thinking"
+api_key_env = "SWITCHYARD_GEMINI_API_KEY"
+timeout_seconds = 300
+
+[capabilities.gemini-live-3-8-flash-extended-thinking]
+id = "gemini-live-3-8-flash-extended-thinking"
+target = "live-3-8-flash-extended-thinking"
+response_modalities = ["AUDIO"]
+system_instruction = "Think through the problem before answering."
+thinking_level = "HIGH"
+
+# --- Resolved IDs: qualified model IDs, serving, measured 2026-11-22 ---
+# Both IDs below were resolved from the project's own models.list (each advertises
+# bidiGenerateContent) and then answered a live session. The former hold reason
+# ("exact model ID unresolved") no longer applies, so the hold is withdrawn —
+# inventory stays, and the measured contract is what is declared.
+#
+# Gemini 2.5 Flash Native Audio Dialog — gemini-2.5-flash-native-audio-latest.
+# Unlimited / 1,000,000 / Unlimited (owner table, row 21).
+[capability_clients.live-2-5-flash-native-audio]
+format = "google_live"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-2.5-flash-native-audio-latest"
+api_key_env = "SWITCHYARD_GEMINI_API_KEY"
+timeout_seconds = 300
+
+[capabilities.gemini-live-2-5-flash-native-audio]
+id = "gemini-live-2-5-flash-native-audio"
+target = "live-2-5-flash-native-audio"
+response_modalities = ["AUDIO"]
+system_instruction = "You are a helpful, live conversational assistant."
+
+# Gemini 3 Flash Live — gemini-3.1-flash-live-preview. Unlimited / 65,000 / Unlimited.
+# [AUDIO] only: [TEXT] and [AUDIO,TEXT] are refused with close 1007.
+[capability_clients.live-3-flash]
+format = "google_live"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.1-flash-live-preview"
+api_key_env = "SWITCHYARD_GEMINI_API_KEY"
+timeout_seconds = 300
+
+[capabilities.gemini-live-3-flash]
+id = "gemini-live-3-flash"
+target = "live-3-flash"
+response_modalities = ["AUDIO"]
+system_instruction = "You are a helpful, live conversational assistant."
+
+# =====================================================================
+# GOOGLE AI STUDIO -- REALTIME MUSIC AND ROBOTICS
+# =====================================================================
+# The last two services in the owner's Free-tier table (rows 20 and 17) and the last
+# two of the 26-model set. Neither is a chat lane, so neither gets a route: one is a
+# WebSocket music session and one is an image-plus-instruction call whose answer is a
+# JSON geometry contract.
+#
+# Quota is the owner-recorded Free-tier ceiling at capture, not a remaining balance.
+# The counters are this deployment's own ledger: minute and day counters are keyed on
+# (quota group, physical model) and charged once per physical call, so a music session
+# is one charge per connection and a spatial request is one charge per image.
+#
+# Both ceilings below are this deployment's own bounds, chosen so a caller cannot hold
+# a bounded resource open indefinitely; they are not provider limits. A music session
+# has no request boundary, which is why its ceiling has to be declared at all: the
+# surface stops forwarding the frame that would cross it and reports the running total
+# beside every audio chunk, so a client never has to guess.
+
+# Lyria Realtime -- lyria-realtime-exp. 15 RPM / no input TPM / 1,500 RPD, 1,048,576
+# context. The setup frame carries the model and nothing else; prompts, generation
+# config and playback control are per-message.
+[capability_clients.music-lyria-realtime]
+format = "google_music"
+base_url = "https://generativelanguage.googleapis.com"
+model = "lyria-realtime-exp"
+api_key_env = "SWITCHYARD_GEMINI_API_KEY"
+timeout_seconds = 300
+quota_group = "google-ai-studio-free"
+requests_per_minute = 15
+daily_request_limit = 1500
+
+[capabilities.gemini-music-lyria-realtime]
+id = "gemini-music-lyria-realtime"
+target = "music-lyria-realtime"
+
+# 32 MiB of delivered audio per session. The surface accounts the decoded length of
+# every audio chunk it forwards, so this is a real ceiling rather than a hope; the
+# first qualified session measures the delivered byte rate, and this number divided by
+# that rate is how many seconds a session may play.
+max_session_audio_bytes = 33554432
+
+# Gemini Robotics ER 2 Preview -- gemini-robotics-er-2-preview. 5 RPM / 250,000 input
+# TPM / 20 RPD, 131,072 context. A plain generateContent call that is asked for one
+# specific geometry contract per task: normalized [y, x] points in 0..1000, boxes, or
+# a trajectory. Prose is refused rather than returned, because a caller that asked for
+# coordinates cannot use a sentence.
+[capability_clients.robotics-er-2]
+format = "google_robotics_spatial"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-robotics-er-2-preview"
+api_key_env = "SWITCHYARD_GEMINI_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free"
+requests_per_minute = 5
+input_tokens_per_minute = 250000
+daily_request_limit = 20
+
+[capabilities.gemini-robotics-er-2-spatial]
+id = "gemini-robotics-er-2-spatial"
+target = "robotics-er-2"
+max_input_tokens = 131072
+
+# 8 MiB of scene per request: a local admission bound, so an oversize image is refused
+# here instead of over the network. The surface reads the PNG/JPEG/WebP header to know
+# the scene's dimensions, so its token estimate is measured from the image itself.
+max_image_bytes = 8388608
+
+# =====================================================================
+# STEPHEN (OpenRouter, dedicated credential)
+# =====================================================================
+# One llm_client, one credential. Every target below it resolves to
+# SWITCHYARD_STEPHEN_OPENROUTER_API_KEY and to nothing else. Clients are
+# built per llm_client and each route's router is populated from that
+# route's targets only, so a target on this client can never be served by
+# the global `openrouter` credential.
+#
+# max_retries = 0 is deliberate. OpenRouter's free-tier daily cap is
+# ACCOUNT-WIDE ("openrouter_free_tier_daily"): once it is exhausted every
+# free model returns 429. Retrying inside one candidate would multiply the
+# attempts against a cap that cannot be satisfied by retrying, and would
+# spend the route's whole fallback budget on the same exhausted account.
+# The ordered candidate list is the retry strategy instead: one attempt per
+# candidate, then an honest failure.
+#
+# attempt_timeout_ms bounds "this candidate is producing nothing" so a hung
+# upstream advances to the next candidate instead of consuming the call.
+[capability_clients.embedding-stephen]
+privacy = "third_party_free"
+format = "openai_embeddings"
+base_url = "https://openrouter.ai/api"
+model = "nvidia/nemotron-3.5-embed-8b:free"
+api_key_env = "SWITCHYARD_STEPHEN_OPENROUTER_API_KEY"
+timeout_seconds = 120
+
+[capability_clients.reranker-stephen]
+privacy = "third_party_free"
+format = "cohere_jina_rerank"
+base_url = "https://openrouter.ai/api"
+model = "nvidia/nemotron-3.5-rerank-8b:free"
+api_key_env = "SWITCHYARD_STEPHEN_OPENROUTER_API_KEY"
+timeout_seconds = 120
+
+[capabilities.ST_Embed]
+id = "ST_Embed"
+target = "embedding-stephen"
+contract = "stephen-embedding-space:nemotron3.5-embed8b-v1"
+dimensions = 4096
+normalization = "L2"
+max_batch = 64
+
+[capabilities.ST_Rerank]
+id = "ST_Rerank"
+target = "reranker-stephen"
+max_candidates = 64
+top_n = 64
+max_doc_chars = 1024
+max_query_chars = 512
+
+# =====================================================================
+# ST tier hierarchy (Stephen's dedicated OpenRouter credential)
+# =====================================================================
+# Only genuinely new targets are declared here. nemotron / flint already
+# exist with correct capability facts. Every ST target resolves to
+# SWITCHYARD_STEPHEN_OPENROUTER_API_KEY and nothing else, because clients are
+# built per [llm_clients.*].
+
+[capabilities.smart-rerank]
+id = "smart-rerank"
+target = "reranker-local"
+candidates = ["reranker-free"]
+max_candidates = 64
+top_n = 64
+max_doc_chars = 1024
+max_query_chars = 512
+
+# Candidate: Gemini embedding alias over embedding-google2 (same space/client).
+[capabilities.smart-gemini-embedding]
+id = "smart-gemini-embedding"
+target = "embedding-google2"
+contract = "google-embedding-space:gemini-embedding-2-v1"
+dimensions = 3072
+normalization = "L2"
+max_batch = 8
+max_input_tokens = 8192
+
+# ---------------------------------------------------------------------------
+# Stephen-keyed twins of the Google free capability lanes (Issue #35).
+# Additive: same model, same wire format, same limits and bounds as the owner
+# lane. The only differences are the credential (Stephen's own AI Studio key)
+# and the quota group, so the two accounts are metered separately.
+# ---------------------------------------------------------------------------
+
+# gemini-embedding-001 (google_embed_content) -- Stephen twin of embedding-google
+[capability_clients.embedding-google-stephen]
+format = "google_embed_content"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-embedding-001"
+api_key_env = "SWITCHYARD_GEMINI_STEPHEN_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free-stephen"
+requests_per_minute = 100
+input_tokens_per_minute = 30000
+daily_request_limit = 1000
+
+[capabilities.stephen-gemini-embedding]
+id = "stephen-gemini-embedding"
+target = "embedding-google-stephen"
+contract = "google-embedding-space:gemini-embedding-001-v1-stephen"
+dimensions = 3072
+normalization = "L2"
+max_batch = 16
+max_input_tokens = 2048
+
+# gemini-embedding-2 (google_embed_content_v2) -- Stephen twin of embedding-google2
+[capability_clients.embedding-google2-stephen]
+format = "google_embed_content_v2"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-embedding-2"
+api_key_env = "SWITCHYARD_GEMINI_STEPHEN_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free-stephen"
+requests_per_minute = 100
+input_tokens_per_minute = 30000
+daily_request_limit = 1000
+
+[capabilities.stephen-gemini-embedding-2]
+id = "stephen-gemini-embedding-2"
+target = "embedding-google2-stephen"
+contract = "google-embedding-space:gemini-embedding-2-v1-stephen"
+dimensions = 3072
+normalization = "L2"
+max_batch = 8
+max_input_tokens = 8192
+
+# gemini-2.5-flash-native-audio-latest (google_live) -- Stephen twin of live-2-5-flash-native-audio
+[capability_clients.live-2-5-flash-native-audio-stephen]
+format = "google_live"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-2.5-flash-native-audio-latest"
+api_key_env = "SWITCHYARD_GEMINI_STEPHEN_API_KEY"
+timeout_seconds = 300
+quota_group = "google-ai-studio-free-stephen"
+
+[capabilities.stephen-gemini-live-2-5-flash-native-audio]
+id = "stephen-gemini-live-2-5-flash-native-audio"
+target = "live-2-5-flash-native-audio-stephen"
+response_modalities = ["AUDIO"]
+system_instruction = "You are a helpful, live conversational assistant."
+
+# gemini-3.5-transcribe-live (google_live) -- Stephen twin of live-3-5-transcribe
+[capability_clients.live-3-5-transcribe-stephen]
+format = "google_live"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.5-transcribe-live"
+api_key_env = "SWITCHYARD_GEMINI_STEPHEN_API_KEY"
+timeout_seconds = 300
+quota_group = "google-ai-studio-free-stephen"
+
+[capabilities.stephen-gemini-live-3-5-transcribe]
+id = "stephen-gemini-live-3-5-transcribe"
+target = "live-3-5-transcribe-stephen"
+response_modalities = ["TEXT"]
+system_instruction = "Transcribe the audio verbatim."
+
+# gemini-3.5-live-translate-preview (google_live) -- Stephen twin of live-3-5-translate
+[capability_clients.live-3-5-translate-stephen]
+format = "google_live"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.5-live-translate-preview"
+api_key_env = "SWITCHYARD_GEMINI_STEPHEN_API_KEY"
+timeout_seconds = 300
+quota_group = "google-ai-studio-free-stephen"
+
+[capabilities.stephen-gemini-live-3-5-translate]
+id = "stephen-gemini-live-3-5-translate"
+target = "live-3-5-translate-stephen"
+response_modalities = ["TEXT"]
+system_instruction = "You translate between languages. Respond only with the translation."
+thinking_budget = 0
+
+# gemini-3.8-live (google_live) -- Stephen twin of live-3-8-flash
+[capability_clients.live-3-8-flash-stephen]
+format = "google_live"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.8-live"
+api_key_env = "SWITCHYARD_GEMINI_STEPHEN_API_KEY"
+timeout_seconds = 300
+quota_group = "google-ai-studio-free-stephen"
+
+[capabilities.stephen-gemini-live-3-8-flash]
+id = "stephen-gemini-live-3-8-flash"
+target = "live-3-8-flash-stephen"
+response_modalities = ["AUDIO"]
+system_instruction = "You are a helpful, live conversational assistant."
+
+# gemini-3.8-live-extended-thinking (google_live) -- Stephen twin of live-3-8-flash-extended-thinking
+[capability_clients.live-3-8-flash-extended-thinking-stephen]
+format = "google_live"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.8-live-extended-thinking"
+api_key_env = "SWITCHYARD_GEMINI_STEPHEN_API_KEY"
+timeout_seconds = 300
+quota_group = "google-ai-studio-free-stephen"
+
+[capabilities.stephen-gemini-live-3-8-flash-extended-thinking]
+id = "stephen-gemini-live-3-8-flash-extended-thinking"
+target = "live-3-8-flash-extended-thinking-stephen"
+response_modalities = ["AUDIO"]
+system_instruction = "Think through the problem before answering."
+thinking_level = "HIGH"
+
+# gemini-3.1-flash-live-preview (google_live) -- Stephen twin of live-3-flash
+[capability_clients.live-3-flash-stephen]
+format = "google_live"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.1-flash-live-preview"
+api_key_env = "SWITCHYARD_GEMINI_STEPHEN_API_KEY"
+timeout_seconds = 300
+quota_group = "google-ai-studio-free-stephen"
+
+[capabilities.stephen-gemini-live-3-flash]
+id = "stephen-gemini-live-3-flash"
+target = "live-3-flash-stephen"
+response_modalities = ["AUDIO"]
+system_instruction = "You are a helpful, live conversational assistant."
+
+# lyria-realtime-exp (google_music) -- Stephen twin of music-lyria-realtime
+[capability_clients.music-lyria-realtime-stephen]
+format = "google_music"
+base_url = "https://generativelanguage.googleapis.com"
+model = "lyria-realtime-exp"
+api_key_env = "SWITCHYARD_GEMINI_STEPHEN_API_KEY"
+timeout_seconds = 300
+quota_group = "google-ai-studio-free-stephen"
+requests_per_minute = 15
+daily_request_limit = 1500
+
+[capabilities.stephen-gemini-music-lyria-realtime]
+id = "stephen-gemini-music-lyria-realtime"
+target = "music-lyria-realtime-stephen"
+max_session_audio_bytes = 33554432
+
+# gemini-robotics-er-2-preview (google_robotics_spatial) -- Stephen twin of robotics-er-2
+[capability_clients.robotics-er-2-stephen]
+format = "google_robotics_spatial"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-robotics-er-2-preview"
+api_key_env = "SWITCHYARD_GEMINI_STEPHEN_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free-stephen"
+requests_per_minute = 5
+input_tokens_per_minute = 250000
+daily_request_limit = 20
+
+[capabilities.stephen-gemini-robotics-er-2-spatial]
+id = "stephen-gemini-robotics-er-2-spatial"
+target = "robotics-er-2-stephen"
+max_input_tokens = 131072
+max_image_bytes = 8388608
+
+# gemini-3.5-transcribe (google_transcribe) -- Stephen twin of transcribe-3-5
+[capability_clients.transcribe-3-5-stephen]
+format = "google_transcribe"
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-3.5-transcribe"
+api_key_env = "SWITCHYARD_GEMINI_STEPHEN_API_KEY"
+timeout_seconds = 120
+quota_group = "google-ai-studio-free-stephen"
+requests_per_minute = 3
+input_tokens_per_minute = 10000
+daily_request_limit = 25
+
+[capabilities.stephen-gemini-transcribe]
+id = "stephen-gemini-transcribe"
+target = "transcribe-3-5-stephen"
+task_prefix = "Transcribe this recording verbatim."
+max_audio_seconds = 300
+max_audio_bytes = 15728640

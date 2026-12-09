@@ -156,6 +156,17 @@ pub(crate) struct DeploymentConfig {
     decision_clients: BTreeMap<String, DecisionClientConfig>,
     #[serde(default)]
     decision_targets: BTreeMap<String, DecisionTargetConfig>,
+    /// Specialized capability endpoints, by configuration name.
+    ///
+    /// Declared here so one deployment document states every surface it serves. The same
+    /// shapes are also usable standalone through [`crate::capability::CapabilityDeployment`],
+    /// so a host that mounts only the embedding and rerank surfaces need not carry a full
+    /// route table.
+    #[serde(default)]
+    capability_clients: BTreeMap<String, crate::capability::CapabilityClientConfig>,
+    /// Caller-visible capabilities, by configuration name.
+    #[serde(default)]
+    capabilities: BTreeMap<String, crate::capability::CapabilityConfig>,
     routes: BTreeMap<String, RouteConfig>,
     /// Where per-target daily request allowances keep their counters.
     ///
@@ -296,6 +307,20 @@ pub(crate) struct RouteConfig {
     /// Only meaningful beside a declared leg: configuration refuses the policy without one,
     /// because a policy that governs nothing reads as a guarantee it cannot provide.
     terminal_policy: Option<TerminalPolicy>,
+    /// The route's explicit statement that its own pool may spend on its own members.
+    ///
+    /// Absent by default, which keeps native's rule: only a free leg's affirmative exhaustion
+    /// authorizes a metered leg. Declared `true`, it states that the deployment named these
+    /// targets as mutually substitutable peers of one paid pool and agrees to keep trying them
+    /// after a failure.
+    ///
+    /// Never inferred from the pool's shape. A pool of metered targets states what a request
+    /// costs and nothing about whether the deployment will keep paying; a pool of undeclared
+    /// targets states nothing about cost at all. The declaration is the authority in both
+    /// cases, and an undeclared pool is grantable because pricing is a separate statement the
+    /// deployment may not have made yet. Configuration refuses it beside a **free** member,
+    /// where free-first ordering and the free-exhaustion rule must govern instead.
+    paid_pool_authorized: Option<bool>,
     /// The policy governing each tier's own boundary.
     ///
     /// Aligned with the tiers and validated at load. An absent or short list is never a silent
@@ -556,6 +581,8 @@ impl EligibleLanes {
             &decisions,
             &self.clients,
             None,
+            // An eligibility alternative lane is not a spend declaration; it inherits none.
+            false,
         )?;
         let lane = Arc::new(lane);
         lanes.insert(key, Arc::clone(&lane));
@@ -592,6 +619,7 @@ impl<'de> Deserialize<'de> for RouteConfig {
         // algorithm field and the deployment would refuse to load. It is not part of the
         // algorithm either -- the terminal tier is a separate lane the route owns.
         let terminal_fallback = take_optional(&mut table, "terminal_fallback")?;
+        let paid_pool_authorized = take_optional(&mut table, "paid_pool_authorized")?;
         let terminal_policy = take_optional(&mut table, "terminal_policy")?;
         let terminal_policies = take_optional(&mut table, "terminal_policies")?;
         let algorithm = AlgorithmSpec::deserialize(toml::Value::Table(table))
@@ -606,6 +634,7 @@ impl<'de> Deserialize<'de> for RouteConfig {
             infra,
             eligibility,
             terminal_fallback,
+            paid_pool_authorized,
             terminal_policy,
             terminal_policies,
         })
@@ -927,6 +956,13 @@ impl DeploymentConfig {
     pub(crate) fn validate(&self) -> RunnerResult<()> {
         self.check_schema_version()?;
 
+        // The capability sections are validated on every load path, not only the one that
+        // builds a Runner. A host assembling algorithms through `AlgorithmFactory` never
+        // constructs one, and a dangling capability that only that path accepted would be a
+        // declaration the deployment cannot serve, advertised as though it could.
+        crate::capability::validate_sections(&self.capability_clients, &self.capabilities)
+            .map_err(RunnerError::configuration)?;
+
         let mut route_names_by_id = HashMap::new();
         for (route_name, config) in &self.routes {
             validate_value("route name", route_name)?;
@@ -1122,6 +1158,7 @@ impl DeploymentConfig {
                 &no_overrides,
                 &decision_clients,
             )?;
+            let paid_pool_grant = self.validate_paid_pool_authorization(route_name, config)?;
             let (standard, caller_auth) = self.build_lane(
                 route_name,
                 &config.algorithm,
@@ -1129,6 +1166,7 @@ impl DeploymentConfig {
                 &decisions,
                 &clients,
                 Some((algorithm, models)),
+                paid_pool_grant,
             )?;
             // Captured before the lane moves into the route: the terminal tier's declared domains
             // are claims about the *primary* pool, so validating them needs the primary model set
@@ -1208,6 +1246,12 @@ impl DeploymentConfig {
                         &decisions,
                         &clients,
                         None,
+                        // A terminal tier is already inside the boundary the terminal policy
+                        // authorized: entry was granted on the primary pool's own evidence, and
+                        // the tier's members are peers the deployment named together for exactly
+                        // this escalation. That is two explicit statements, not an inference
+                        // from the pool's shape, so the tier's metered peers may advance.
+                        true,
                     )?;
                     terminal_tiers.push(Arc::new(lane));
                 }
@@ -1264,10 +1308,51 @@ impl DeploymentConfig {
             }
             routes.push((config.id.clone(), route));
         }
+        // Already validated in `validate`, which every load path runs; resolved here because
+        // resolution needs the same shapes the Runner serving surface will store.
+        //
+        // Resolved through the budget-binding path with the SAME governor the completion
+        // routes dispatch against, so a capability call and a generation on one project draw
+        // on one minute window. `quota.state_dir` is the same directory the target
+        // allowances count in, so one deployment has one ledger rather than one per surface.
+        // A capability budget that cannot be attached is a startup error: accepting the
+        // declaration and dispatching uncounted is the cap nobody enforces.
+        let capabilities = crate::capability::resolve_with_budget(
+            &crate::capability::CapabilityDeployment {
+                clients: self.capability_clients.clone(),
+                capabilities: self.capabilities.clone(),
+            },
+            Some(&governor),
+            self.quota.as_ref().map(|quota| quota.state_dir.as_path()),
+        )
+        .map_err(RunnerError::configuration)?;
+        // Decision lanes are the same decision targets a route calls as its judges, reached
+        // directly by name. Built from the same resolved client map, so a lane and a judge
+        // pointing at one target share one client and one set of credentials: two clients for
+        // one target is how a budget gets charged twice or not at all.
+        let mut decision_lanes = BTreeMap::new();
+        for (name, target) in &self.decision_targets {
+            let Some(client) = decision_clients.get(&target.decision_client) else {
+                // `validate` already refuses an unknown decision client, so this is not
+                // reachable from a loaded document. Skipping rather than unwrapping keeps a
+                // resolution bug from taking the process down with it.
+                continue;
+            };
+            decision_lanes.insert(
+                name.clone(),
+                crate::runner::DecisionLane {
+                    name: name.clone(),
+                    model: target.id.clone(),
+                    client: Arc::clone(client),
+                },
+            );
+        }
         let runner = Runner::new(routes)
             .with_fallback_url(fallback_base_url)
             .with_provider_api_keys(provider_api_keys)
-            .with_model_properties_probes(model_properties_probes);
+            .with_model_properties_probes(model_properties_probes)
+            .with_decision_lanes(decision_lanes)
+            .with_capabilities(capabilities);
         Ok(runner)
     }
 
@@ -1362,6 +1447,67 @@ impl DeploymentConfig {
     /// whenever the pool was merely busy, which is the escalation the tier exists to prevent.
     /// Every refusal here names the route and the offending target, because a terminal tier that
     /// silently loses a leg is indistinguishable from one that never had it.
+    ///
+    /// # The paid-pool grant
+    ///
+    /// `paid_pool_authorized` lets a walk keep trying peers of one pool after a failure. The
+    /// declaration is the authority; the pool's shape never is. An undeclared pool is therefore
+    /// grantable, because pricing is a separate statement the deployment may simply not have
+    /// made - refusing on that ground would turn a missing cost field into a second, unstated
+    /// authorization requirement, and would leave an unpriced pool permanently unable to fail
+    /// over.
+    ///
+    /// One shape is refused, and it is a contradiction rather than a missing declaration: a
+    /// **free** member. Free legs are already reachable without authority, and the free-first
+    /// and free-exhaustion rules must govern them. Beside a free member the grant would let a
+    /// metered peer be bought before that pool's free allowance was tried at all, which is
+    /// exactly what those rules exist to prevent.
+    ///
+    /// A pool of fewer than two targets is also refused. A grant is authority to advance to a
+    /// *peer*, so one with no peer authorizes nothing; loading it would let a deployment carry
+    /// a spending statement that reads as a guarantee and provides none, the same shape
+    /// [`Self::validate_terminal_fallback`] refuses for a policy with no declared leg.
+    ///
+    /// A route that declares no grant keeps native's rule exactly, which is every route that does
+    /// not opt in.
+    fn validate_paid_pool_authorization(
+        &self,
+        route_name: &str,
+        config: &RouteConfig,
+    ) -> RunnerResult<bool> {
+        if config.paid_pool_authorized != Some(true) {
+            return Ok(false);
+        }
+        let pool = config.algorithm.routing_target_names();
+        if pool.len() < 2 {
+            return Err(RunnerError::configuration(format!(
+                "route {route_name} declares paid_pool_authorized but its pool names {} target; \
+                 a grant authorizes a transition to a peer, so a pool with no peer \
+                 authorizes nothing and would read as a guarantee it cannot provide",
+                pool.len()
+            )));
+        }
+        for name in &pool {
+            let Some(target) = self.targets.get(*name) else {
+                // Unreachable in practice: target resolution runs first and its own refusal is
+                // clearer. Kept explicit so this validator never silently passes an unresolved
+                // name as if the grant covered it.
+                return Err(RunnerError::configuration(format!(
+                    "route {route_name} paid_pool_authorized names unknown target {name}"
+                )));
+            };
+            if target.spend_tier == Some(SpendTierConfig::Free) {
+                return Err(RunnerError::configuration(format!(
+                    "route {route_name} declares paid_pool_authorized but candidate {name} \
+                     declares spend_tier = \"free\"; a pool with cheaper capacity must keep \
+                     free-first ordering and the free-exhaustion rule, so the grant is refused \
+                     rather than allowed to spend past an untried free leg"
+                )));
+            }
+        }
+        Ok(true)
+    }
+
     fn validate_terminal_fallback(
         &self,
         route_name: &str,
@@ -1492,6 +1638,13 @@ impl DeploymentConfig {
             .collect()
     }
 
+    /// `paid_pool_grant` conveys the route's spend authorization into this lane's router.
+    ///
+    /// It is a parameter rather than a field read because the declaration that supplies it
+    /// differs by call site: a primary lane reads the route's own `paid_pool_authorized`, while
+    /// a terminal tier is already inside a boundary the terminal policy authorized and states
+    /// its own membership in `terminal_fallback`. Passing it explicitly keeps the two grants
+    /// distinguishable at the point where each is decided.
     fn build_lane(
         &self,
         route_name: &str,
@@ -1500,6 +1653,7 @@ impl DeploymentConfig {
         decisions: &LaneDecisions<'_>,
         clients: &BTreeMap<String, Arc<TranslatingLlmClient>>,
         built: Option<AlgorithmAndModels>,
+        paid_pool_grant: bool,
     ) -> RunnerResult<(ExecutionLane, Option<CallerAuthKind>)> {
         let (algorithm, mut models) = if let Some(built) = built {
             built
@@ -1513,6 +1667,7 @@ impl DeploymentConfig {
         };
         let (route_clients, caller_auth) =
             self.build_route_clients(route_name, route, targets, decisions, clients)?;
+        let route_clients = route_clients.with_pool_spend_authorization(paid_pool_grant);
         let anthropic_auxiliary_target =
             self.build_anthropic_auxiliary_target(route, targets, clients);
         let responses_auxiliary_target =
@@ -3027,6 +3182,136 @@ cutoff = 0.4
             assert!(ordinary.decide(request).await.is_err());
         }
         Ok(())
+    }
+
+    /// The capability sections are part of the deployment document, not a separate file the
+    /// host must remember to load. This proves a document that declares them reaches the
+    /// runner's serving surface with the settings it declared.
+    #[test]
+    fn capability_sections_load_into_the_runner() -> RunnerResult<()> {
+        let config = format!(
+            r#"{VALID_CONFIG}
+
+[capability_clients.embedding_engine]
+format = "openai_embeddings"
+base_url = "https://engine.test/"
+model = "embed-model"
+api_key_env = "EMBED_KEY"
+
+[capabilities.local-embedding]
+id = "local-embedding"
+target = "embedding_engine"
+contract = "local-space:v1"
+dimensions = 1024
+normalization = "L2"
+max_batch = 64
+"#
+        );
+        let runner = Runner::from_toml(&config)?;
+        let capability = runner
+            .capability("local-embedding")
+            .expect("resolved capability is reachable by its public id");
+        assert_eq!(capability.url, "https://engine.test/v1/embeddings");
+        assert_eq!(capability.model, "embed-model");
+        assert_eq!(capability.dimensions, Some(1024));
+        assert_eq!(capability.contract.as_deref(), Some("local-space:v1"));
+        assert_eq!(capability.max_batch, Some(64));
+
+        // The advertised set and the lookup agree: a listed id is a servable one.
+        assert!(runner.capabilities().contains_key("local-embedding"));
+        assert_eq!(runner.capabilities().len(), 1);
+        Ok(())
+    }
+
+    /// A deployment that declares no capability sections must load unchanged, and must answer
+    /// every capability id with nothing rather than with an empty capability.
+    #[test]
+    fn a_deployment_without_capability_sections_exposes_none() -> RunnerResult<()> {
+        let runner = Runner::from_toml(VALID_CONFIG)?;
+        assert!(runner.capabilities().is_empty());
+        assert!(runner.capability("local-embedding").is_none());
+        Ok(())
+    }
+
+    /// A capability naming an unknown client is a load-time error, not a silently absent
+    /// surface: the document would otherwise advertise an id the deployment cannot serve.
+    #[test]
+    fn a_capability_naming_an_unknown_client_fails_the_load() {
+        let config = format!(
+            r#"{VALID_CONFIG}
+
+[capabilities.dangling]
+id = "dangling"
+target = "no_such_client"
+contract = "space:v1"
+dimensions = 8
+"#
+        );
+        let error = Runner::from_toml(&config).expect_err("load must refuse it");
+        let message = error.to_string();
+        assert!(
+            message.contains("no_such_client"),
+            "the refusal must name the missing client, got: {message}"
+        );
+    }
+
+    /// The same refusal must hold on the factory path, which builds algorithms without ever
+    /// constructing a Runner. Validating only in the Runner path would leave this host
+    /// accepting a capability declaration it cannot serve.
+    #[test]
+    fn a_dangling_capability_fails_the_factory_path_too() {
+        let config = format!(
+            r#"{VALID_CONFIG}
+
+[capabilities.dangling]
+id = "dangling"
+target = "no_such_client"
+contract = "space:v1"
+dimensions = 8
+"#
+        );
+        let error = AlgorithmFactory::from_toml(&config)
+            .expect("parsing succeeds; validation happens when algorithms are built")
+            .build_configured()
+            .err()
+            .expect("the factory path must refuse a dangling capability");
+        assert!(
+            error.to_string().contains("no_such_client"),
+            "the refusal must name the missing client, got: {error}"
+        );
+    }
+
+    /// Two capability sections sharing one id would collapse in the resolved map, so the load
+    /// refuses them instead of silently serving whichever was written last.
+    #[test]
+    fn duplicate_capability_ids_fail_the_load() {
+        let config = format!(
+            r#"{VALID_CONFIG}
+
+[capability_clients.engine]
+format = "openai_embeddings"
+base_url = "https://engine.test"
+model = "m"
+
+[capabilities.first]
+id = "shared"
+target = "engine"
+contract = "space:v1"
+dimensions = 8
+
+[capabilities.second]
+id = "shared"
+target = "engine"
+contract = "space:v1"
+dimensions = 8
+"#
+        );
+        let error = Runner::from_toml(&config).expect_err("load must refuse it");
+        let message = error.to_string();
+        assert!(
+            message.contains("both declare id shared"),
+            "the refusal must name the duplicated id, got: {message}"
+        );
     }
 
     fn alternative_config(algorithm: &str) -> String {

@@ -8,6 +8,12 @@
 mod algorithm;
 #[cfg(not(target_os = "wasi"))]
 mod algorithm_factory;
+// Gated with the rest of the HTTP-backed surface. Every consumer of this module is already
+// non-WASI: `config` and `runner` are gated above and below, and the one external reader -
+// the server's capability surfaces - is not a WASI target. The WASM FFI imports
+// `AlgorithmSpec` only. Leaving it ungated pulled `switchyard-llm-client` (a non-WASI
+// dependency) into a module that WASI builds still compiled.
+#[cfg(not(target_os = "wasi"))]
 pub mod capability;
 #[cfg(not(target_os = "wasi"))]
 mod config;

@@ -3,9 +3,19 @@
 
 //! Rust HTTP server for libsy algorithms.
 
+mod audio_contract;
+mod capability_admission;
+mod capability_google_embed;
+mod capability_http;
+mod capability_live;
+mod capability_speech;
+mod capability_spatial;
+mod capability_surfaces;
+mod capability_transcribe;
 mod capabilities;
 pub mod config;
 mod metrics;
+mod named_decision;
 mod observability;
 mod redaction;
 mod response;
@@ -195,6 +205,13 @@ pub struct ServerState {
     routing_log: Option<SharedRoutingLog>,
     track_cache_eligibility: bool,
     model_catalog: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
+    /// HTTP clients for capability engines, one pool per declared deadline.
+    capability_http: capability_http::ClientSet,
+    /// Public ids of the capability surfaces this deployment exposes, sorted.
+    ///
+    /// Captured at construction from the runner's resolved set, so a request naming an
+    /// unknown id can be told what does exist without re-reading configuration.
+    capability_ids: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -250,6 +267,11 @@ impl SharedRoutingLog {
 }
 
 impl ServerState {
+    /// HTTP client for a capability engine with the declared deadline.
+    fn capability_http_for(&self, timeout_seconds: Option<u64>) -> Result<reqwest::Client, String> {
+        self.capability_http.get(timeout_seconds)
+    }
+
     /// Creates HTTP-server state around an already configured runner.
     pub fn from_runner(runner: Runner) -> ServerResult<Self> {
         let metrics = metrics::registry().map_err(ServerError::new)?;
@@ -262,6 +284,7 @@ impl ServerState {
             runner.models().map(|model| model.algorithm),
         );
         let redactor = redaction::Redactor::new(runner.provider_api_keys());
+        let capability_ids: Vec<String> = runner.capabilities().keys().cloned().collect();
         Ok(Self {
             redactor: Arc::new(redactor),
             runner: Arc::new(runner),
@@ -271,6 +294,8 @@ impl ServerState {
             routing_log: None,
             track_cache_eligibility: tracking_enabled_from_env(),
             model_catalog: Arc::default(),
+            capability_http: capability_http::ClientSet::default(),
+            capability_ids,
         })
     }
 
@@ -577,6 +602,28 @@ pub fn build_llm_router(state: ServerState) -> Router {
 pub fn build_switchyard_router(state: ServerState) -> Router {
     let mut router = primary_llm_routes()
         .route("/v1/decision", post(decision))
+        .route("/v1/embeddings", post(capability_surfaces::embeddings))
+        .route("/v1/rerank", post(capability_surfaces::rerank))
+        .route("/v1/audio/speech", post(capability_speech::speech))
+        // A Live session is a WebSocket: the route upgrades, and everything the session
+        // costs and permits is decided before the socket opens.
+        .route(
+            "/v1/live/{capability}",
+            get(capability_live::live_session),
+        )
+        // Spatial reasoning returns validated coordinates, never prose: the response is
+        // parsed against the contract of the task the caller asked for.
+        .route("/v1/spatial", post(capability_spatial::spatial))
+        // A named typed decision: the caller names the lane and sends a typed request. No
+        // selection, no fallback, no prose.
+        .route(
+            "/v1/decisions/{name}",
+            post(named_decision::named_decision),
+        )
+        .route(
+            "/v1/audio/transcriptions",
+            post(capability_transcribe::transcriptions),
+        )
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route(
             "/v1/responses/input_tokens",

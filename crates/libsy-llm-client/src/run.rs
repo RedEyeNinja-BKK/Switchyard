@@ -390,6 +390,19 @@ async fn call_first_available<'a>(
     // The most recent failure, kept so a route that skips every remaining candidate can
     // answer with the real cause instead of an invented one.
     let mut last_error: Option<LibsyError> = None;
+    // The route's declared authorization to spend on its own pool.
+    //
+    // This is evidence the *deployment* supplied, not something the walk infers. When the
+    // route states it, peers of one declared pool are mutually substitutable and a failure on
+    // one is a reason to try the next. When it does not, only a free leg's affirmative
+    // exhaustion can authorize a metered leg - native's rule, unchanged.
+    //
+    // It is deliberately NOT `the pool has no free member`. A pool of metered targets states
+    // what a request costs; it does not state that the deployment agrees to keep paying after
+    // a failure. A pool of *undeclared* targets states nothing at all about cost, so inferring
+    // authorization from it would let the most ignorant configuration spend the most freely.
+    // Both remain unauthorized unless the route says otherwise.
+    let pool_spend_authorized = clients.pool_spend_authorized();
 
     for (index, target) in models.iter().enumerate() {
         // A candidate this route may not afford is *skipped*, not treated as the end of the
@@ -411,8 +424,27 @@ async fn call_first_available<'a>(
         let cheaper_behind = models[index + 1..]
             .iter()
             .any(|later| clients.spend_tier(later) == crate::economic::SpendTier::Free);
+        // A declared pool grant covers every peer of this pool that is not declared free.
+        //
+        // `Paid` and `Unknown` both qualify, and for the same reason: the deployment stated
+        // that this pool's members are mutually substitutable, so a failure on one is a reason
+        // to try the next. The grant is the authority here; the shape of the pool is not. An
+        // undeclared tier is included because the opposite rule would leave an unpriced pool
+        // permanently unable to fail over, and pricing is a separate declaration the
+        // deployment may simply not have made yet - refusing on that ground would turn a
+        // missing cost field into a second, unstated authorization requirement.
+        //
+        // A `Free` peer is excluded because dispatching it needs no authority at all: it is
+        // already reachable, so an intervening paid member must not buy its way past it.
+        // Configuration refuses a grant declared beside a free member, so a grant that loads
+        // always describes a pool with no cheaper leg left untried.
+        //
+        // The opening dispatch's free-first rule is decided above and is not relaxed here.
+        let grant_covers = pool_spend_authorized && tier != crate::economic::SpendTier::Free;
         if !crate::economic::opening_dispatch_allowed(tier, cheaper_behind)
-            || (last_error.is_some() && !crate::economic::permits_dispatch(tier, paid_authorized))
+            || (last_error.is_some()
+                && !grant_covers
+                && !crate::economic::permits_dispatch(tier, paid_authorized))
         {
             // The all-eligible-domain rule, and the reason it is consulted here rather than
             // after the loop. "Trying a later candidate" is only true if one exists that this
@@ -931,6 +963,13 @@ pub struct ClientRouter {
     /// router for the same reason `rate_limit_fallback_disabled` is: it is per-target
     /// deployment policy, not a property of the transport.
     spend_tiers: Arc<HashMap<ModelId, SpendTier>>,
+    /// Whether this route's pool may spend on its own members.
+    ///
+    /// Set only by an explicit deployment declaration
+    /// ([`Self::with_pool_spend_authorization`]); never inferred from the absence of a free
+    /// member, because a pool that names no free leg says nothing about whether the deployment
+    /// agrees to pay for the legs it did name.
+    pool_spend_authorized: bool,
 }
 
 struct ClientRouting {
@@ -1019,6 +1058,7 @@ impl ClientRouter {
         Self {
             rate_limit_fallback_disabled: Arc::default(),
             spend_tiers: Arc::default(),
+            pool_spend_authorized: false,
             inner: Arc::new(ClientRouting {
                 routing: Routing::ByModel(by_model),
                 decision_clients,
@@ -1047,6 +1087,7 @@ impl ClientRouter {
         Self {
             rate_limit_fallback_disabled: Arc::default(),
             spend_tiers: Arc::default(),
+            pool_spend_authorized: false,
             inner: Arc::new(ClientRouting {
                 routing: Routing::Single(client),
                 decision_clients,
@@ -1080,6 +1121,41 @@ impl ClientRouter {
     pub fn with_spend_tiers(mut self, tiers: HashMap<ModelId, SpendTier>) -> Self {
         self.spend_tiers = Arc::new(tiers);
         self
+    }
+
+    /// Declare that this route's pool is authorized to spend on its own members.
+    ///
+    /// This is an *explicit* statement from the deployment, and it is the only thing that lets
+    /// a walk continue past a failure to a metered or undeclared sibling when no free leg exists
+    /// to authorize it. It is deliberately not inferable: a pool of metered targets is a
+    /// statement about what a request costs, never a statement that the deployment agrees to
+    /// keep paying after a failure. A pool of *undeclared* targets says even less - nobody said
+    /// what those requests cost - so it must not be able to authorize itself either. An
+    /// undeclared pool is still grantable *by declaration*, because pricing is a separate
+    /// statement and a missing one is not a second authorization requirement.
+    ///
+    /// Reachability is unchanged. A paid or undeclared candidate is still refused by
+    /// [`permits_dispatch`](crate::permits_dispatch) unless authority has been latched; what
+    /// this declaration adds is that the pool's *own* membership is sufficient evidence to keep
+    /// trying peers the deployment already named as mutually substitutable. Free-first ordering,
+    /// opening deferral and the free-leg exhaustion requirement are all untouched.
+    ///
+    /// The natural producer is the route's terminal authorization boundary: a route that has
+    /// already proven its primary pool cannot serve, and that is walking a declared terminal
+    /// tier the deployment named for exactly this purpose, is authorized to try that tier's
+    /// peers. See [`Self::with_spend_tiers`] for the per-target cost declarations this works
+    /// beside.
+    pub fn with_pool_spend_authorization(mut self, authorized: bool) -> Self {
+        self.pool_spend_authorized = authorized;
+        self
+    }
+
+    /// Whether this route's pool may spend on its own members without free-leg evidence.
+    ///
+    /// Read by [`call_first_available`] when deciding a transition. `false` (the default) is
+    /// native's behaviour: only a free leg's affirmative exhaustion authorizes a metered leg.
+    fn pool_spend_authorized(&self) -> bool {
+        self.pool_spend_authorized
     }
 
     /// The declared tier for `target`, or [`SpendTier::Unknown`] when none was declared.

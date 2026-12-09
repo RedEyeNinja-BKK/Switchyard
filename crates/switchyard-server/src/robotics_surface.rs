@@ -753,6 +753,7 @@ pub(crate) async fn spatial(
                 format!(
                     "capability {} returned {status} but its body could not be read: {error} \
                      (reservation retained: dispatch established)",
+                    capability.id,
                 ),
             );
         }

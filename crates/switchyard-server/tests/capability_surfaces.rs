@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use axum::response::IntoResponse;
 // Aliased because this module also defines a `post` helper that issues one request; the
 // router's method constructor and that helper would otherwise share one name.
 use axum::routing::post as post_route;

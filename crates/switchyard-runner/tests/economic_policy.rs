@@ -309,7 +309,10 @@ state_dir = "{state_dir_display}"
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "{endpoint}/v1"
-max_retries = 1
+# No retry: the assertions below count the provider calls the economic gate authorized, and a
+# retried attempt on a target that declares an allowance would appear as a second call to the
+# same leg. Retry policy is not what this file tests.
+max_retries = 0
 failure_cooldown_ms = 0
 
 [targets.metered_free]
@@ -366,8 +369,10 @@ async fn a_declared_daily_limit_is_actually_enforced() {
     )
     .await;
     // The paid leg must be refused: the free allowance was spent, and a model-scoped
-    // exhaustion does not authorize paying to work around one slug's allocation.
-    respond(&server, "vendor/paid-model", exhausted_account(), 1).await;
+    // exhaustion does not authorize paying to work around one slug's allocation. `expect(0)`
+    // makes that a verified fact. It was `expect(1)`, which asserted the opposite of the
+    // sentence above it and could only pass if the rule under test were broken.
+    respond(&server, "vendor/paid-model", exhausted_account(), 0).await;
 
     // Two requests fit the declared limit.
     for attempt in 0..2 {
@@ -458,6 +463,20 @@ fn terminal_config(
     fallback: &str,
 ) -> String {
     let state_dir_display = state_dir.display();
+    // The terminal target exists only when the case declares a terminal leg. A target the route
+    // never references is refused at load, so a builder that always emitted it would make
+    // "drop the declaration to burn the counter" unloadable -- which is how the allowance-burn
+    // helper failed, not for anything the case was measuring.
+    let terminal_target = if fallback.trim() == "[]" {
+        ""
+    } else {
+        r#"
+[targets.terminal_paid]
+id = "vendor/terminal-model"
+llm_client = "primary"
+spend_tier = "paid"
+"#
+    };
     format!(
         r#"
 schema_version = 1
@@ -468,7 +487,8 @@ state_dir = "{state_dir_display}"
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "{endpoint}/v1"
-max_retries = 1
+# No retry, for the same reason as the metered fixture above.
+max_retries = 0
 failure_cooldown_ms = 0
 
 [targets.primary_free]
@@ -476,12 +496,7 @@ id = "vendor/primary-model"
 llm_client = "primary"
 spend_tier = "free"
 daily_request_limit = 2
-
-[targets.terminal_paid]
-id = "vendor/terminal-model"
-llm_client = "primary"
-spend_tier = "paid"
-
+{terminal_target}
 [routes.chat]
 id = "chat"
 type = "passthrough"
@@ -727,7 +742,10 @@ schema_version = 1
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "{endpoint}/v1"
-max_retries = 1
+# No retry: the assertions below state the exact call order, and a retried 503 would put the
+# same leg in the list twice. Which peer is tried next is the question; how many times one peer
+# is retried is not.
+max_retries = 0
 failure_cooldown_ms = 0
 
 [targets.first]
@@ -764,7 +782,10 @@ schema_version = 1
 [llm_clients.primary]
 format = "openai_chat"
 base_url = "{endpoint}/v1"
-max_retries = 1
+# No retry: the assertions below state the exact call order, and a retried 503 would put the
+# same leg in the list twice. Which peer is tried next is the question; how many times one peer
+# is retried is not.
+max_retries = 0
 failure_cooldown_ms = 0
 
 [targets.first]
@@ -820,8 +841,13 @@ async fn a_declared_paid_pool_advances_through_every_leg() {
         .execute(request(), None)
         .await
         .expect("an authorized paid pool must reach the peer that can serve");
+    // `selected_model` is the candidate the algorithm opened with -- `selected_model_ids.first()`
+    // -- so it is "first" even though a later peer answered. The leg that actually served is
+    // `served_model`, which is what this assertion is about.
+    assert_eq!(output.selected_model, "first");
     assert_eq!(
-        output.selected_model, "third",
+        output.response.served_model().map(|model| model.as_str()),
+        Some("third"),
         "the route must end on the leg that actually answered"
     );
     assert_eq!(

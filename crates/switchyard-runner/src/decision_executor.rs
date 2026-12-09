@@ -1298,7 +1298,7 @@ mod tests {
         );
         DecisionRequest {
             model: None,
-            context,
+            input: context,
             questions,
         }
     }

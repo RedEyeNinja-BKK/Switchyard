@@ -329,7 +329,6 @@ type = "passthrough"
 target = "metered_free"
 candidates = ["paid_after"]
 "#,
-        state_dir = state_dir.display(),
     )
 }
 

@@ -1814,6 +1814,14 @@ fn capability_budget(
 mod resolve_tests {
     use super::*;
 
+    /// Parses a capability fixture without resolving it.
+    ///
+    /// This module was split out of `tests`, which kept this helper; the tests here parse a
+    /// fixture before resolving it, so they need their own.
+    fn deployment(source: &str) -> CapabilityDeployment {
+        toml::from_str(source).expect("capability fixture parses")
+    }
+
     /// Resolves a fixture that may declare budgets through the binding path.
     ///
     /// The tests below assert things orthogonal to budgets - contract survival, declared

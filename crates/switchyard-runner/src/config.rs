@@ -3577,7 +3577,12 @@ contract = "space:v1"
 dimensions = 8
 "#
         );
-        let error = Runner::from_toml(&config).expect_err("load must refuse it");
+        // Matched rather than `expect_err`: `Runner` holds the provider API keys, so it
+        // deliberately does not derive Debug, and the refusal message is what is under test.
+        let error = match Runner::from_toml(&config) {
+            Ok(_) => panic!("load must refuse it"),
+            Err(error) => error,
+        };
         let message = error.to_string();
         assert!(
             message.contains("no_such_client"),
@@ -3636,7 +3641,12 @@ contract = "space:v1"
 dimensions = 8
 "#
         );
-        let error = Runner::from_toml(&config).expect_err("load must refuse it");
+        // Matched rather than `expect_err`: `Runner` holds the provider API keys, so it
+        // deliberately does not derive Debug, and the refusal message is what is under test.
+        let error = match Runner::from_toml(&config) {
+            Ok(_) => panic!("load must refuse it"),
+            Err(error) => error,
+        };
         let message = error.to_string();
         assert!(
             message.contains("both declare id shared"),

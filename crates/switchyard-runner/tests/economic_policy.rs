@@ -298,12 +298,13 @@ target = "only_free"
 /// request must be refused, and `quota_scope` is left unset to mean model-scoped, which is
 /// what a per-model free-tier allocation is.
 fn metered_config(endpoint: &str, state_dir: &std::path::Path, tier: &str) -> String {
+    let state_dir_display = state_dir.display();
     format!(
         r#"
 schema_version = 1
 
 [quota]
-state_dir = "{state_dir}"
+state_dir = "{state_dir_display}"
 
 [llm_clients.primary]
 format = "openai_chat"
@@ -457,12 +458,13 @@ fn terminal_config(
     policy: &str,
     fallback: &str,
 ) -> String {
+    let state_dir_display = state_dir.display();
     format!(
         r#"
 schema_version = 1
 
 [quota]
-state_dir = "{state_dir}"
+state_dir = "{state_dir_display}"
 
 [llm_clients.primary]
 format = "openai_chat"

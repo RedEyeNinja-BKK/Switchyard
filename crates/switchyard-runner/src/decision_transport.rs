@@ -488,7 +488,7 @@ mod tests {
         );
         DecisionRequest {
             model: None,
-            context: json!({"session": "abc"}),
+            input: json!({"session": "abc"}),
             questions,
         }
     }
@@ -515,7 +515,7 @@ mod tests {
         );
         DecisionRequest {
             model: None,
-            context: json!({}),
+            input: json!({}),
             questions,
         }
     }
@@ -533,7 +533,7 @@ mod tests {
         );
         DecisionRequest {
             model: None,
-            context: json!({}),
+            input: json!({}),
             questions,
         }
     }

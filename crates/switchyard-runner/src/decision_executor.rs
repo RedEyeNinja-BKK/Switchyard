@@ -1319,7 +1319,7 @@ mod tests {
         );
         DecisionRequest {
             model: None,
-            context: json!("state"),
+            input: json!("state"),
             questions,
         }
     }
@@ -1394,7 +1394,7 @@ mod tests {
         );
         let request = DecisionRequest {
             model: None,
-            context: json!("state"),
+            input: json!("state"),
             questions,
         };
         let failure = local().eligibility(&request).unwrap_err();

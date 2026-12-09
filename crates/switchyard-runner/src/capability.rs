@@ -470,6 +470,19 @@ fn same_surface(target: CapabilityFormat, candidate: CapabilityFormat) -> bool {
     target == candidate
 }
 
+impl CapabilityConfig {
+    /// Whether a Live session for this capability produces audio the caller hears.
+    ///
+    /// `max_session_audio_bytes` bounds DELIVERED audio, so it is only meaningful on a
+    /// session that delivers some. A transcription or translation session answers in text;
+    /// its exposure is the audio it consumes, which this field does not measure.
+    fn delivers_audio(&self) -> bool {
+        self.response_modalities
+            .as_ref()
+            .is_some_and(|modalities| modalities.iter().any(|m| m == "AUDIO"))
+    }
+}
+
 /// Configured capability endpoints and the capabilities that name them.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct CapabilityDeployment {
@@ -801,21 +814,36 @@ pub(crate) fn validate_sections(
                          instruction text, or omit the field"
                     ));
                 }
-                // A Live session is stateful, so neither resource it can consume without
-                // bound has a request boundary to stop it. Both ceilings are therefore
-                // declared rather than inferred, on the same reasoning as a music session's
-                // audio ceiling: a limit read at admission cannot be forgotten at runtime.
-                let Some(limit) = capability.max_session_audio_bytes else {
+                // A Live session is stateful, so a resource it produces without bound has no
+                // request boundary to stop it, and the wall-clock ceiling is always required.
+                // The audio ceiling is required only where audio is actually DELIVERED:
+                // `max_session_audio_bytes` bounds the output stream the surface accounts as
+                // it forwards chunks, so on a TEXT-only session it would guard a stream that
+                // never exists. A transcript session's real exposure is its input, which this
+                // field does not measure; demanding it here would be a limit that can never
+                // fire, and the production candidate's four transcription and translation
+                // capabilities are exactly that shape.
+                if capability.delivers_audio() {
+                    let Some(limit) = capability.max_session_audio_bytes else {
+                        return Err(format!(
+                            "capability {name} delivers audio over a Live session and must \
+                             declare max_session_audio_bytes, the delivered audio one session \
+                             may produce; a stateful session has no request boundary to bound it"
+                        ));
+                    };
+                    if limit == 0 {
+                        return Err(format!(
+                            "capability {name} declares max_session_audio_bytes = 0, which would \
+                             deliver no audio at all"
+                        ));
+                    }
+                } else if capability.max_session_audio_bytes == Some(0) {
+                    // Harmless on its own, but it means the declaration is lying about a
+                    // stream this session does not have, so it is refused rather than kept.
                     return Err(format!(
-                        "capability {name} serves a Live session and must declare \
-                         max_session_audio_bytes, the audio one session may carry; a stateful \
-                         session has no request boundary to bound it"
-                    ));
-                };
-                if limit == 0 {
-                    return Err(format!(
-                        "capability {name} declares max_session_audio_bytes = 0, which would \
-                         admit no audio at all"
+                        "capability {name} declares max_session_audio_bytes = 0 while delivering \
+                         no audio; state a positive ceiling with an AUDIO response modality, or \
+                         omit the field"
                     ));
                 }
                 if client.timeout_seconds.is_none() {
@@ -2503,8 +2531,18 @@ daily_request_limit = 1000
             deployment(&zero_ceiling)
                 .validate()
                 .expect_err("a zero audio ceiling would admit no audio")
-                .contains("would admit no audio")
+                .contains("would deliver no audio at all")
         );
+        // The ceiling bounds DELIVERED audio, so a session that delivers none does not need
+        // it. Four production capabilities are exactly this shape -- transcription and
+        // translation answer in text -- and a rule that demanded the field of them would
+        // refuse a deployment whose sessions can never reach it.
+        let text_only = base.replace("response_modalities = [\"AUDIO\"]",
+                                     "response_modalities = [\"TEXT\"]")
+                             .replace("max_session_audio_bytes = 33554432\n", "");
+        deployment(&text_only)
+            .validate()
+            .expect("a TEXT-only Live session needs no delivered-audio ceiling");
         // The wall-clock ceiling is the client's, and a Live client without one has no bound
         // on how long one caller may hold the project's window.
         let no_timeout = format!(

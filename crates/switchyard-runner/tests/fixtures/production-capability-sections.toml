@@ -502,6 +502,11 @@ timeout_seconds = 300
 id = "gemini-live-3-8-flash"
 target = "live-3-8-flash"
 response_modalities = ["AUDIO"]
+
+# 32 MiB of delivered audio per session, matching the music lanes. A Live session is
+# stateful, so without a ceiling one caller can hold the project's minute window open
+# for as long as the provider keeps streaming.
+max_session_audio_bytes = 33554432
 system_instruction = "You are a helpful, live conversational assistant."
 
 # Gemini 3.8 Live Extended Thinking — owner-qualified ID, unlimited RPD, 65,000 input TPM.
@@ -516,6 +521,11 @@ timeout_seconds = 300
 id = "gemini-live-3-8-flash-extended-thinking"
 target = "live-3-8-flash-extended-thinking"
 response_modalities = ["AUDIO"]
+
+# 32 MiB of delivered audio per session, matching the music lanes. A Live session is
+# stateful, so without a ceiling one caller can hold the project's minute window open
+# for as long as the provider keeps streaming.
+max_session_audio_bytes = 33554432
 system_instruction = "Think through the problem before answering."
 thinking_level = "HIGH"
 
@@ -538,6 +548,11 @@ timeout_seconds = 300
 id = "gemini-live-2-5-flash-native-audio"
 target = "live-2-5-flash-native-audio"
 response_modalities = ["AUDIO"]
+
+# 32 MiB of delivered audio per session, matching the music lanes. A Live session is
+# stateful, so without a ceiling one caller can hold the project's minute window open
+# for as long as the provider keeps streaming.
+max_session_audio_bytes = 33554432
 system_instruction = "You are a helpful, live conversational assistant."
 
 # Gemini 3 Flash Live — gemini-3.1-flash-live-preview. Unlimited / 65,000 / Unlimited.
@@ -553,6 +568,11 @@ timeout_seconds = 300
 id = "gemini-live-3-flash"
 target = "live-3-flash"
 response_modalities = ["AUDIO"]
+
+# 32 MiB of delivered audio per session, matching the music lanes. A Live session is
+# stateful, so without a ceiling one caller can hold the project's minute window open
+# for as long as the provider keeps streaming.
+max_session_audio_bytes = 33554432
 system_instruction = "You are a helpful, live conversational assistant."
 
 # =====================================================================
@@ -763,6 +783,11 @@ quota_group = "google-ai-studio-free-stephen"
 id = "stephen-gemini-live-2-5-flash-native-audio"
 target = "live-2-5-flash-native-audio-stephen"
 response_modalities = ["AUDIO"]
+
+# 32 MiB of delivered audio per session, matching the music lanes. A Live session is
+# stateful, so without a ceiling one caller can hold the project's minute window open
+# for as long as the provider keeps streaming.
+max_session_audio_bytes = 33554432
 system_instruction = "You are a helpful, live conversational assistant."
 
 # gemini-3.5-transcribe-live (google_live) -- Stephen twin of live-3-5-transcribe
@@ -809,6 +834,11 @@ quota_group = "google-ai-studio-free-stephen"
 id = "stephen-gemini-live-3-8-flash"
 target = "live-3-8-flash-stephen"
 response_modalities = ["AUDIO"]
+
+# 32 MiB of delivered audio per session, matching the music lanes. A Live session is
+# stateful, so without a ceiling one caller can hold the project's minute window open
+# for as long as the provider keeps streaming.
+max_session_audio_bytes = 33554432
 system_instruction = "You are a helpful, live conversational assistant."
 
 # gemini-3.8-live-extended-thinking (google_live) -- Stephen twin of live-3-8-flash-extended-thinking
@@ -824,6 +854,11 @@ quota_group = "google-ai-studio-free-stephen"
 id = "stephen-gemini-live-3-8-flash-extended-thinking"
 target = "live-3-8-flash-extended-thinking-stephen"
 response_modalities = ["AUDIO"]
+
+# 32 MiB of delivered audio per session, matching the music lanes. A Live session is
+# stateful, so without a ceiling one caller can hold the project's minute window open
+# for as long as the provider keeps streaming.
+max_session_audio_bytes = 33554432
 system_instruction = "Think through the problem before answering."
 thinking_level = "HIGH"
 
@@ -840,6 +875,11 @@ quota_group = "google-ai-studio-free-stephen"
 id = "stephen-gemini-live-3-flash"
 target = "live-3-flash-stephen"
 response_modalities = ["AUDIO"]
+
+# 32 MiB of delivered audio per session, matching the music lanes. A Live session is
+# stateful, so without a ceiling one caller can hold the project's minute window open
+# for as long as the provider keeps streaming.
+max_session_audio_bytes = 33554432
 system_instruction = "You are a helpful, live conversational assistant."
 
 # lyria-realtime-exp (google_music) -- Stephen twin of music-lyria-realtime

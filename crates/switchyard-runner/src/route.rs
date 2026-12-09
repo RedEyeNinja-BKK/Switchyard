@@ -38,7 +38,7 @@ use crate::request_fit;
 /// its pool — it admits an image and then dispatches it to a member that cannot read one.
 /// Carrying the target-level declaration in the same shape is what lets the candidate filter
 /// and the `/v1/models` projection read one vocabulary.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct ModelCapabilities {
     pub context_window: Option<u32>,
     pub tool_calling: Option<bool>,

@@ -1082,7 +1082,12 @@ impl DeploymentConfig {
             // to fail at dispatch on a 429 the declaration already predicted.
             if let Some(ceiling) = config.context_window {
                 let ceiling = u64::from(ceiling);
-                for (target_name, target) in &config.targets {
+                // Only this route's own targets: a sibling route's budget is not this
+                // route's declaration, and the deployment-level loop must not judge it.
+                for target_name in config.routing_target_names() {
+                    let Some(target) = self.targets.get(target_name) else {
+                        continue;
+                    };
                     if let Some(limit) = target.input_tokens_per_minute {
                         if ceiling > limit {
                             return Err(RunnerError::configuration(format!(

@@ -526,7 +526,7 @@ impl Route {
                     response,
                 });
             }
-            Err(error) => error,
+            Err(error) => RunnerError::Algorithm(error),
         };
         // The entry claim is the route's own policy over the primary pool.
         let mut authorization = self.terminal_authorization(tiers, &lane, &trace, &self.domains);
@@ -573,7 +573,7 @@ impl Route {
                     });
                 }
                 Err(error) => {
-                    last_error = error;
+                    last_error = RunnerError::Algorithm(error);
                     // The tier's own record becomes the evidence for the next boundary. Swap it
                     // into the trace the loop judges from, so the claim is about THIS tier.
                     trace = tier_trace;

@@ -1190,7 +1190,7 @@ impl DeploymentConfig {
             // are claims about the *primary* pool, so validating them needs the primary model set
             // and not the terminal lane's.
             let primary_models = standard
-                .models
+                .models()
                 .models_for(&switchyard_protocol::Category::Any)
                 .to_vec();
             // Judges are included so a judge answer maps to its provider model too.
@@ -2293,10 +2293,12 @@ impl DeploymentConfig {
             if let Some(limit) = target.input_tokens_per_minute {
                 // A declared per-request ceiling above the whole minute's budget can never
                 // be admitted, so the pair is refused rather than silently narrowed.
-                if let Some(ceiling) = target.context_window {
-                    if ceiling > limit {
+                // The advertised window belongs to the route, not to one target, so the
+                // ceiling is read from the route that owns this target.
+                if let Some(ceiling) = self.context_window {
+                    if u64::from(ceiling) > limit {
                         return Err(RunnerError::configuration(format!(
-                            "target {target_name} context_window {ceiling} exceeds its \
+                            "route context_window {ceiling} for target {target_name} exceeds its \
                              input_tokens_per_minute {limit}; a single request larger than \
                              the window can never be admitted"
                         )));

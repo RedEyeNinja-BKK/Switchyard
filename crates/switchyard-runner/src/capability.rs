@@ -1537,7 +1537,8 @@ fn build_target(
         governor,
         quota_state_dir,
         budgets,
-        declarations,
+        daily,
+        windows,
     )?;
     Ok(CapabilityTarget {
         client: client_name.to_string(),

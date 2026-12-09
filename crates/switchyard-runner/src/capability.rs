@@ -484,10 +484,17 @@ impl CapabilityConfig {
 }
 
 /// Configured capability endpoints and the capabilities that name them.
+///
+/// `deny_unknown_fields` is deliberate. A manifest spells these tables
+/// `[capability_clients.*]` and `[capabilities.*]`, and the alias below reads that spelling.
+/// Without the refusal a further rename would not fail: every field here carries
+/// `#[serde(default)]`, so a document whose tables were all unrecognized would deserialize to
+/// two empty maps and `validate` would succeed for a deployment that declares nothing.
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CapabilityDeployment {
     /// Endpoints, by configuration name.
-    #[serde(default)]
+    #[serde(default, alias = "capability_clients")]
     pub clients: BTreeMap<String, CapabilityClientConfig>,
     /// Caller-visible capabilities, by configuration name.
     #[serde(default)]
@@ -2746,8 +2753,17 @@ model = "r"
                 .contains("has no token budget to enforce")
         );
 
+        // The vector-contract rule asks what the WIRE produces, so the case has to be an audio
+        // lane. Building it on `GOOGLE_CLIENT` proved nothing: that client is
+        // `google_embed_content`, where `dimensions` is a required field. The document was
+        // refused one branch earlier for the voice, so the assertion never reached the rule it
+        // named and its expected message belonged to a branch the fixture could not enter.
+        let speech_client = GOOGLE_CLIENT.replace(
+            "format = \"google_embed_content\"",
+            "format = \"google_speech\"",
+        );
         let embedding_fields_on_audio = format!(
-            "{GOOGLE_CLIENT}\n[capabilities.tts]\nid = \"tts\"\ntarget = \"gemini\"\n\
+            "{speech_client}\n[capabilities.tts]\nid = \"tts\"\ntarget = \"gemini\"\n\
              voice = \"Kore\"\naudio_format = \"wav\"\naudio_sample_rate = 24000\n\
              max_input_tokens = 8192\ndimensions = 1024\n"
         );
@@ -2767,6 +2783,33 @@ model = "r"
         deployment(&control)
             .validate()
             .expect("the control declaration is valid");
+    }
+
+    #[test]
+    fn a_table_name_the_reader_does_not_know_is_refused_not_read_as_empty() {
+        // The failure this guards is silent by construction. Every field of the deployment is
+        // `#[serde(default)]`, so a document whose table headers were renamed - or whose
+        // excerpt was copied from a manifest that spells them differently - deserializes to
+        // two empty maps. `validate` then has no capability to complain about and returns
+        // `Ok` for a deployment that declares nothing at all. Measured: the production
+        // fixture used the manifest's `[capability_clients.*]` header while this type read
+        // `clients`, and the first symptom was a bogus "references unknown capability client"
+        // error on the alphabetically-first id, not a parse failure.
+        let source = "\
+[clients.engine_a]\nformat = \"openai_embeddings\"\nbase_url = \"https://engine-a.test\"\n\
+model = \"a\"\n\n[capabilities.space]\nid = \"space\"\ntarget = \"engine_a\"\n\
+contract = \"space:v1\"\ndimensions = 8\n";
+        deployment(&source)
+            .validate()
+            .expect("the control document is valid under the recognized spelling");
+
+        let misspelled = source
+            .replace("[capability_clients.", "[capability_endpoints.")
+            .replace("[clients.", "[endpoints.");
+        assert!(
+            toml::from_str::<CapabilityDeployment>(&misspelled).is_err(),
+            "an unknown table name must be a parse error, not an empty deployment"
+        );
     }
 
     #[test]
@@ -2928,6 +2971,10 @@ top_n = 5
         // because every one of the seven Google formats was unknown to the schema.
         // `include_str!` resolves relative to this file's directory (`src/`), so the fixture
         // is one level up, not two: `../../tests` reached `crates/tests`, which does not exist.
+        //
+        // The fixture is a VERBATIM excerpt, so it keeps the manifest's own table names
+        // (`[capability_clients.*]`, `[capabilities.*]`) rather than this type's field names.
+        // That is the point: it proves the reader accepts the spelling a real manifest uses.
         let source = include_str!("../tests/fixtures/production-capability-sections.toml");
         let deployment: CapabilityDeployment =
             toml::from_str(source).expect("production sections parse");

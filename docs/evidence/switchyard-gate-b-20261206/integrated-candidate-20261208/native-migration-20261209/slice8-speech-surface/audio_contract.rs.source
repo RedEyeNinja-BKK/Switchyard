@@ -1,0 +1,405 @@
+//! The audio wire contract these surfaces will and will not accept.
+//!
+//! Both audio surfaces deal in the same thing: linear PCM inside a container, described by a
+//! MIME type the provider chooses. The rate, the channel count and the sample width all
+//! change how the bytes must be interpreted, so a payload is only accepted when the MIME
+//! agrees with what this deployment declares and with what the bytes can actually be.
+//!
+//! This exists because accepting "base64 that decodes to an even number of bytes" does not
+//! establish that the bytes are PCM at all. Even length is satisfied by any 16-bit-looking
+//! buffer: a JPEG, a stereo stream wrongly labelled mono, or a 48 kHz stream declared at
+//! 24 kHz. Each of those has an even byte count and each would have been labelled and
+//! returned as audio that plays at the wrong speed or as noise.
+//!
+//! The accepted contract is the one measured on this deployment's speech lanes:
+//! `audio/L16;codec=pcm;rate=24000` and `audio/l16; rate=24000; channels=1`. Parsing is
+//! case-insensitive and tolerates the spacing variation those two real forms show.
+
+/// How the incoming bytes are known to be laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PcmContract {
+    /// Samples per second.
+    pub sample_rate: u32,
+    /// Interleaved channels. Only mono is accepted today.
+    pub channels: u16,
+}
+
+impl PcmContract {
+    /// Bytes in one sample frame across all channels.
+    pub fn frame_bytes(self) -> usize {
+        usize::from(self.channels) * 2
+    }
+
+    /// Seconds of audio in a payload of `len` bytes.
+    ///
+    /// Computed from the contract rather than read from a header, because the rate is what
+    /// the duration and therefore the token charge depend on.
+    ///
+    /// Test-only until the transcription surface lands: that surface charges by duration and
+    /// becomes the production caller. Compiled in before then it would be dead code, which
+    /// this workspace rejects.
+    #[cfg(test)]
+    pub fn seconds(self, len: usize) -> f64 {
+        let frames = len / self.frame_bytes();
+        frames as f64 / f64::from(self.sample_rate)
+    }
+}
+
+/// Splits `type; k=v; k=v` into a lowercase type and its parameters.
+fn split_mime(mime: &str) -> (String, Vec<(String, String)>) {
+    let mut parts = mime.split(';');
+    let kind = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+    let mut params = Vec::new();
+    for part in parts {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.split_once('=') {
+            Some((key, value)) => params.push((
+                key.trim().to_ascii_lowercase(),
+                value.trim().trim_matches('"').to_ascii_lowercase(),
+            )),
+            // A bare token with no value is not a parameter this contract understands, but
+            // it is not a contradiction either: `audio/L16;codec=pcm` is the shape that
+            // matters. Ignoring it keeps a provider's extra token from being an outage.
+            None => {}
+        }
+    }
+    (kind, params)
+}
+
+fn param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+/// Establishes the PCM contract from a provider MIME type and this deployment's declaration.
+///
+/// Returns the concrete layout when the two agree, and a reason when they do not. Every
+/// refusal here is about a *contradiction* or an *unrecognised encoding*, never about a
+/// missing optional token.
+pub(crate) fn parse_pcm_mime(
+    mime: &str,
+    declared_rate: Option<u32>,
+) -> Result<PcmContract, String> {
+    let (kind, params) = split_mime(mime);
+    if kind.is_empty() {
+        return Err("no audio MIME type was reported, so the encoding cannot be established".to_string());
+    }
+    // Only linear PCM. `audio/wav` would be a container to parse; these surfaces receive raw
+    // samples inside JSON, so a container here is a contract change, not a variation.
+    let recognized = matches!(kind.as_str(), "audio/l16" | "audio/pcm" | "audio/x-pcm");
+    if !recognized {
+        return Err(format!(
+            "audio MIME type {kind:?} is not a recognized linear-PCM wire; this surface accepts \
+             audio/L16 or audio/pcm only, because an unrecognised encoding would be relabelled \
+             as PCM and returned as noise"
+        ));
+    }
+    // A declared codec must be PCM. `codec=opus` on an L16 type would be a lie in one
+    // direction or the other, and the bytes cannot satisfy both.
+    if let Some(codec) = param(&params, "codec")
+        && !matches!(codec, "pcm" | "l16" | "pcm_s16le" | "s16le")
+    {
+        return Err(format!(
+            "audio codec {codec:?} is not PCM; this surface does not transcode"
+        ));
+    }
+    // Channel interleaving changes where a sample frame ends. Only mono is declared by this
+    // deployment, so a multichannel stream would be written into a mono WAV header and play
+    // at the wrong rate for half its length.
+    let channels = match param(&params, "channels") {
+        None => 1u16,
+        Some(value) => match value.parse::<u16>() {
+            Ok(1) => 1,
+            Ok(0) => {
+                return Err("audio declares channels=0, which cannot describe a stream".to_string());
+            }
+            Ok(other) => {
+                return Err(format!(
+                    "audio declares {other} channels but this surface writes mono; a \
+                     multichannel payload in a mono container would play at the wrong rate"
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "audio channel count {value:?} is not a number, so the sample layout is \
+                     unknown"
+                ));
+            }
+        },
+    };
+    // The rate is the stronger check: a payload at a rate other than the declared one has a
+    // duration and a token charge that are simply wrong.
+    let reported = match param(&params, "rate") {
+        None => None,
+        Some(value) => match value.parse::<u32>() {
+            Ok(0) => {
+                return Err("audio declares rate=0, which cannot describe a stream".to_string());
+            }
+            Ok(rate) => Some(rate),
+            Err(_) => {
+                return Err(format!(
+                    "audio sample rate {value:?} is not a number, so the byte rate is unknown"
+                ));
+            }
+        },
+    };
+    if let (Some(reported), Some(declared)) = (reported, declared_rate)
+        && reported != declared
+    {
+        return Err(format!(
+            "audio reports {reported} Hz but this capability declares {declared} Hz; a WAV \
+             header written at the declared rate would play at the wrong speed"
+        ));
+    }
+    Ok(PcmContract {
+        sample_rate: reported.or(declared_rate).unwrap_or(24_000),
+        channels,
+    })
+}
+
+/// A RIFF/WAVE header around mono 16-bit PCM.
+///
+/// The payload is copied through unchanged: this function adds a header, it does not convert
+/// samples. Byte order is therefore whatever the provider sent, which is why the contract
+/// above has to be established before this is called.
+pub(crate) fn wav_from_pcm(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
+    let channels: u16 = 1;
+    let bits: u16 = 16;
+    let block_align = channels * bits / 8;
+    let byte_rate = sample_rate * u32::from(block_align);
+    let data_len = pcm.len() as u32;
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+/// The PCM payload of a mono 16-bit WAV, with the same contract checks as the wire path.
+///
+/// Transcription accepts a caller-supplied container, so the header is the only description
+/// of the bytes available. A header claiming something this surface cannot interpret is
+/// refused rather than parsed optimistically.
+///
+/// Test-only until the transcription surface lands, which is the production consumer of a
+/// caller-supplied container. Compiled in before then it would be dead code.
+#[cfg(test)]
+pub(crate) fn pcm_from_wav(wav: &[u8]) -> Result<(Vec<u8>, PcmContract), String> {
+    if wav.len() < 12 {
+        return Err("audio is shorter than a RIFF header".to_string());
+    }
+    if &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return Err("audio is not a RIFF/WAVE container".to_string());
+    }
+    let mut cursor = 12usize;
+    let mut contract: Option<PcmContract> = None;
+    while cursor + 8 <= wav.len() {
+        let id = &wav[cursor..cursor + 4];
+        let size = u32::from_le_bytes(
+            wav[cursor + 4..cursor + 8]
+                .try_into()
+                .map_err(|_| "truncated chunk length".to_string())?,
+        ) as usize;
+        let body = cursor + 8;
+        let end = body
+            .checked_add(size)
+            .ok_or_else(|| "audio chunk length overflows".to_string())?;
+        if end > wav.len() {
+            return Err(format!(
+                "audio chunk {:?} declares {size} bytes but only {} remain",
+                String::from_utf8_lossy(id),
+                wav.len() - body
+            ));
+        }
+        if id == b"fmt " {
+            if size < 16 {
+                return Err("audio fmt chunk is too short to describe PCM".to_string());
+            }
+            let format = u16::from_le_bytes([wav[body], wav[body + 1]]);
+            let channels = u16::from_le_bytes([wav[body + 2], wav[body + 3]]);
+            let rate = u32::from_le_bytes([
+                wav[body + 4],
+                wav[body + 5],
+                wav[body + 6],
+                wav[body + 7],
+            ]);
+            let bits = u16::from_le_bytes([wav[body + 14], wav[body + 15]]);
+            // 1 = PCM, 0xFFFE = WAVE_FORMAT_EXTENSIBLE, which still carries PCM samples.
+            // Anything else (3 = IEEE float, 6 = A-law, 7 = mu-law) is a different codec.
+            if !matches!(format, 1 | 0xFFFE) {
+                return Err(format!(
+                    "audio format tag {format} is not linear PCM; this surface does not \
+                     transcode"
+                ));
+            }
+            if bits != 16 {
+                return Err(format!(
+                    "audio is {bits}-bit, not 16-bit; this surface does not convert sample width"
+                ));
+            }
+            if channels != 1 {
+                return Err(format!(
+                    "audio has {channels} channels; this surface accepts mono only"
+                ));
+            }
+            if rate == 0 {
+                return Err("audio declares a zero sample rate".to_string());
+            }
+            contract = Some(PcmContract {
+                sample_rate: rate,
+                channels,
+            });
+        } else if id == b"data" {
+            let Some(contract) = contract else {
+                return Err("audio carries a data chunk before any fmt chunk".to_string());
+            };
+            if !size.is_multiple_of(contract.frame_bytes()) {
+                return Err(format!(
+                    "audio data is {size} bytes, not a whole number of {}-byte sample frames",
+                    contract.frame_bytes()
+                ));
+            }
+            return Ok((wav[body..end].to_vec(), contract));
+        }
+        // Chunks are word-aligned: an odd size is followed by one pad byte.
+        cursor = end + (size & 1);
+    }
+    Err("audio carries no data chunk".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_measured_wire_forms_are_accepted() {
+        for mime in [
+            "audio/L16;codec=pcm;rate=24000",
+            "audio/l16; rate=24000; channels=1",
+            "AUDIO/L16;RATE=24000",
+            "audio/L16;rate=24000",
+        ] {
+            let c = parse_pcm_mime(mime, Some(24_000))
+                .unwrap_or_else(|e| panic!("{mime} should be accepted, got: {e}"));
+            assert_eq!(c.sample_rate, 24_000);
+            assert_eq!(c.channels, 1);
+        }
+    }
+
+    #[test]
+    fn a_non_pcm_encoding_is_refused_rather_than_relabelled() {
+        // Each of these would previously have been accepted on an even byte count alone.
+        for mime in ["audio/mpeg", "audio/opus", "audio/wav", "image/jpeg", ""] {
+            assert!(
+                parse_pcm_mime(mime, Some(24_000)).is_err(),
+                "{mime:?} must be refused: an unrecognised encoding would be relabelled PCM"
+            );
+        }
+    }
+
+    #[test]
+    fn a_contradictory_codec_is_refused() {
+        let e = parse_pcm_mime("audio/L16;codec=opus;rate=24000", Some(24_000)).unwrap_err();
+        assert!(e.contains("not PCM"), "{e}");
+    }
+
+    #[test]
+    fn a_rate_that_disagrees_with_the_declaration_is_refused() {
+        let e = parse_pcm_mime("audio/L16;rate=48000", Some(24_000)).unwrap_err();
+        assert!(e.contains("48 Hz") || e.contains("48000"), "{e}");
+        assert!(e.contains("24000"), "{e}");
+    }
+
+    #[test]
+    fn a_multichannel_stream_is_refused_because_the_writer_is_mono() {
+        let e = parse_pcm_mime("audio/L16;channels=2;rate=24000", Some(24_000)).unwrap_err();
+        assert!(e.contains("mono"), "{e}");
+    }
+
+    #[test]
+    fn a_zero_or_unparseable_parameter_is_refused() {
+        assert!(parse_pcm_mime("audio/L16;rate=0", None).is_err());
+        assert!(parse_pcm_mime("audio/L16;rate=fast", None).is_err());
+        assert!(parse_pcm_mime("audio/L16;channels=0", None).is_err());
+    }
+
+    #[test]
+    fn a_wav_header_describes_the_payload_it_carries() {
+        let pcm = vec![0u8; 480];
+        let wav = wav_from_pcm(&pcm, 24_000);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+        let riff = u32::from_le_bytes(wav[4..8].try_into().unwrap());
+        assert_eq!(riff as usize, wav.len() - 8);
+        let data = u32::from_le_bytes(wav[40..44].try_into().unwrap());
+        assert_eq!(data as usize, pcm.len());
+    }
+
+    #[test]
+    fn the_container_round_trips_through_the_parser() {
+        let pcm: Vec<u8> = (0..960u16).map(|i| (i % 251) as u8).collect();
+        let wav = wav_from_pcm(&pcm, 24_000);
+        let (back, contract) = pcm_from_wav(&wav).expect("own header must parse");
+        assert_eq!(back, pcm, "payload must survive the round trip byte-for-byte");
+        assert_eq!(contract.sample_rate, 24_000);
+        assert_eq!(contract.channels, 1);
+        // 480 frames at 24 kHz = 20 ms.
+        assert!((contract.seconds(back.len()) - 0.020).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_float_wav_is_refused_rather_than_read_as_pcm() {
+        let mut wav = wav_from_pcm(&[0u8; 64], 24_000);
+        // format tag 3 = IEEE float
+        wav[20] = 3;
+        let e = pcm_from_wav(&wav).unwrap_err();
+        assert!(e.contains("not linear PCM"), "{e}");
+    }
+
+    #[test]
+    fn an_eight_bit_wav_is_refused_rather_than_upscaled() {
+        let mut wav = wav_from_pcm(&[0u8; 64], 24_000);
+        wav[34..36].copy_from_slice(&8u16.to_le_bytes());
+        let e = pcm_from_wav(&wav).unwrap_err();
+        assert!(e.contains("16-bit"), "{e}");
+    }
+
+    #[test]
+    fn a_truncated_wav_is_refused_rather_than_read_past_the_end() {
+        let wav = wav_from_pcm(&[7u8; 480], 24_000);
+        for cut in [0, 4, 11, 20, 40, wav.len() - 1] {
+            assert!(
+                pcm_from_wav(&wav[..cut]).is_err(),
+                "a {cut}-byte prefix must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_partial_sample_frame_is_refused() {
+        let mut wav = wav_from_pcm(&[0u8; 480], 24_000);
+        // Claim one more byte of data than is a whole frame.
+        let data = 484u32;
+        wav[40..44].copy_from_slice(&data.to_le_bytes());
+        wav.push(0);
+        let e = pcm_from_wav(&wav).unwrap_err();
+        assert!(e.contains("sample frames"), "{e}");
+    }
+}

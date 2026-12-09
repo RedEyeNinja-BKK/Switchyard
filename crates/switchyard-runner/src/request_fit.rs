@@ -89,11 +89,18 @@ pub fn wants_tools(request: &LlmRequest, body: &Value) -> bool {
     // `ToolChoice::None` is the decoded form of the same statement, so it is excluded for the
     // same reason. This is deliberately the exact rule the ingress check already enforced:
     // one predicate, two callers, no second opinion about what a "none" means.
+    //
+    // The word "none" does not always decode to `ToolChoice::None`. The OpenAI Chat wire maps
+    // only the bare string `"none"`; the object spelling `{"type": "none"}`, which that wire
+    // also accepts and callers do send, arrives as `ToolChoice::Raw`. Answering the variant
+    // alone therefore let the decoded half of this function disagree with the preserved-body
+    // half about the very same body — a request that says "no tool" twice over, counted as
+    // wanting one. Both halves now consult one rule.
     !request.tools.is_empty()
         || request
             .tool_choice
             .as_ref()
-            .is_some_and(|choice| !matches!(choice, ToolChoice::None))
+            .is_some_and(tool_choice_wants_tools)
         || ["tools", "functions"].iter().any(|key| {
             body.get(key)
                 .and_then(Value::as_array)
@@ -108,11 +115,26 @@ pub fn wants_tools(request: &LlmRequest, body: &Value) -> bool {
             .is_some_and(|value| !value.is_null() && value.as_bool() != Some(false))
 }
 
-/// Whether a preserved `tool_choice` value asks for a tool.
+/// Whether a decoded `tool_choice` asks for a tool.
 ///
-/// Mirrors the ingress rule exactly, including the object spelling
-/// `{"type": "none"}`: the key being present is not the question, and answering the
-/// presence question instead is the defect this function exists to avoid.
+/// The normalized variant is the first answer, but it is not the whole answer: a wire that
+/// cannot normalize a spelling preserves it as [`ToolChoice::Raw`], and a raw value that says
+/// "none" must not be read as intent. Both halves of the question are asked here so the
+/// decoded path and the preserved-body path cannot reach different conclusions.
+fn tool_choice_wants_tools(choice: &ToolChoice) -> bool {
+    match choice {
+        ToolChoice::None => false,
+        ToolChoice::Raw(value) => is_tool_choice_enabled(value),
+        _ => true,
+    }
+}
+
+/// Whether a `tool_choice` value asks for a tool.
+///
+/// Answers the value, never the key's presence: the key being present is not the question,
+/// and answering the presence question instead is the defect this function exists to avoid.
+/// The object spelling `{"type": "none"}` counts as declining, because callers send it and
+/// the OpenAI Chat wire accepts it.
 fn is_tool_choice_enabled(value: &Value) -> bool {
     !value.is_null()
         && value.as_str() != Some("none")
@@ -1105,9 +1127,7 @@ mod tests {
         for body in [
             json!({"input": "hello", "tools": [{"type": "web_search"}]}),
             json!({"input": "hello", "functions": [{"name": "lookup", "parameters": {"type": "object"}}]}),
-            json!({"input": "hello", "tool_choice": "none"}),
             json!({"input": "hello", "tool_choice": {"type": "web_search"}}),
-            json!({"input": "hello", "parallel_tool_calls": false}),
             json!({"input": [{"type": "additional_tools", "tools": []}]}),
             json!({"input": [{"type": "shell_call", "id": "shell_1", "call_id": "call_1", "action": {"commands": ["pwd"]}}]}),
             json!({"input": [
@@ -1124,6 +1144,55 @@ mod tests {
         let body = json!({"messages": [{"role": "user", "content": "hello"}], "tools": [], "functions": []});
         let request = decode_request(OpenAiChat, &body)?;
         assert_eq!(unsupported_capability(capabilities, &request, &body), None);
+        Ok(())
+    }
+
+    // A control that declines tools is not a request for them, in either spelling.
+    //
+    // The OpenAI Chat wire normalizes the bare string "none" to `ToolChoice::None` but keeps
+    // the object form `{"type": "none"}` as `ToolChoice::Raw`, so a rule that consults only
+    // the normalized variant reads the same decline two different ways depending on how it
+    // was spelled. This test passes on the variant-only rule for the string form and fails
+    // only on the object form, which is what makes it worth keeping.
+    #[test]
+    fn a_control_that_declines_tools_is_not_a_tool_request() -> TestResult {
+        let capabilities = ModelCapabilities {
+            tool_calling: Some(false),
+            ..Default::default()
+        };
+        for body in [
+            json!({"messages": [{"role": "user", "content": "hello"}], "tool_choice": "none"}),
+            json!({"messages": [{"role": "user", "content": "hello"}],
+                   "tool_choice": {"type": "none"}}),
+            json!({"messages": [{"role": "user", "content": "hello"}],
+                   "function_call": "none"}),
+            json!({"messages": [{"role": "user", "content": "hello"}],
+                   "parallel_tool_calls": false}),
+        ] {
+            let request = decode_request(OpenAiChat, &body)?;
+            assert_eq!(
+                unsupported_capability(capabilities, &request, &body),
+                None,
+                "declining tools must not be read as requesting them: {body}"
+            );
+        }
+        // The positive spellings still refuse, so the exclusion is not a blanket pass.
+        for body in [
+            json!({"messages": [{"role": "user", "content": "hello"}], "tool_choice": "auto"}),
+            json!({"messages": [{"role": "user", "content": "hello"}],
+                   "tool_choice": {"type": "function", "function": {"name": "f"}}}),
+            json!({"messages": [{"role": "user", "content": "hello"}],
+                   "parallel_tool_calls": true}),
+            json!({"messages": [{"role": "user", "content": "hello"}],
+                   "function_call": {"name": "f"}}),
+        ] {
+            let request = decode_request(OpenAiChat, &body)?;
+            assert_eq!(
+                unsupported_capability(capabilities, &request, &body),
+                Some("tool_calling"),
+                "{body}"
+            );
+        }
         Ok(())
     }
 

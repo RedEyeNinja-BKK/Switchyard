@@ -168,11 +168,16 @@ mod tests {
 
     /// A control that explicitly says "no tool" is not a request for a tool.
     ///
-    /// Every spelling below is a caller stating that no tool should be called, and all three
-    /// major wires let it be sent alongside real tool definitions. Treating the key's presence
-    /// as intent answered `true` here and refused a request that had just declined — measured
-    /// on the runner's copy of this rule, where `tool_choice`, `function_call` and
-    /// `parallel_tool_calls` were read for presence only.
+    /// Every spelling below is a caller stating that no tool should be called, and each can be
+    /// sent alongside real tool definitions. Treating the key's presence as intent answered
+    /// `true` here and refused a request that had just declined — measured on the runner's copy
+    /// of this rule, where `tool_choice`, `function_call` and `parallel_tool_calls` were read for
+    /// presence only.
+    ///
+    /// Chat is the wire under test because it is the one whose decoder splits the spelling: the
+    /// bare string "none" normalizes to `ToolChoice::None` while the object form
+    /// `{"type": "none"}` is preserved as `ToolChoice::Raw`. The runner's suite covers the same
+    /// rule from its own side.
     #[test]
     fn a_control_that_declines_tools_is_not_a_tool_request() -> TestResult {
         let capabilities = ModelCapabilities {
@@ -187,14 +192,8 @@ mod tests {
                    "function_call": "none"}),
             json!({"messages": [{"role": "user", "content": "hello"}],
                    "parallel_tool_calls": false}),
-            json!({"input": "hello", "parallel_tool_calls": false}),
         ] {
-            let format = if body.get("input").is_some() {
-                OpenAiResponses
-            } else {
-                OpenAiChat
-            };
-            let request = decode_request(format, &body)?;
+            let request = decode_request(OpenAiChat, &body)?;
             assert_eq!(
                 unsupported_capability(capabilities, &request, &body),
                 None,

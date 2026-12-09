@@ -2767,11 +2767,15 @@ model = "r"
              voice = \"Kore\"\naudio_format = \"wav\"\naudio_sample_rate = 24000\n\
              max_input_tokens = 8192\ndimensions = 1024\n"
         );
+        // Asserted against the message the branch actually emits: "fields ... which describe".
+        // The singular "describes" this used to name was never emitted by any branch, so the
+        // assertion could not have passed in any configuration -- and because the fixture was
+        // also wrong (an embedding client, refused one branch earlier), nothing surfaced it.
         assert!(
             deployment(&embedding_fields_on_audio)
                 .validate()
                 .expect_err("embedding fields on an audio lane must be refused")
-                .contains("describes a vector contract this lane does not produce")
+                .contains("describe a vector contract this lane does not produce")
         );
 
         // Control: the same embedding declaration without the voice is valid, so the guard is

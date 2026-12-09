@@ -294,7 +294,7 @@ pub fn upstream_refusal(response: RawDecisionResponse, api_key: &str) -> LlmClie
 /// to every target drawing on it, so cloning it here is a refcount bump rather than a second
 /// ledger. `None` means the deployment declared no such budget for this target, which is the
 /// honest state for a target that never stated a limit - not a silent zero.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DecisionBudget {
     /// The daily counter this target draws on, when one is declared.
     pub allowance: Option<Arc<DailyRequestAllowance>>,

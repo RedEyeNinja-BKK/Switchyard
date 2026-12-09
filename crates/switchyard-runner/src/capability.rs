@@ -2911,7 +2911,9 @@ top_n = 5
         // production candidate manifest - 36 clients and 38 capabilities over eight formats -
         // must parse, validate and resolve. Before this slice it could not even parse,
         // because every one of the seven Google formats was unknown to the schema.
-        let source = include_str!("../../tests/fixtures/production-capability-sections.toml");
+        // `include_str!` resolves relative to this file's directory (`src/`), so the fixture
+        // is one level up, not two: `../../tests` reached `crates/tests`, which does not exist.
+        let source = include_str!("../tests/fixtures/production-capability-sections.toml");
         let deployment: CapabilityDeployment =
             toml::from_str(source).expect("production sections parse");
         deployment

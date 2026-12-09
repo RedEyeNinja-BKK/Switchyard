@@ -390,6 +390,13 @@ async fn call_first_available<'a>(
     // The most recent failure, kept so a route that skips every remaining candidate can
     // answer with the real cause instead of an invented one.
     let mut last_error: Option<LibsyError> = None;
+    // The declared tier of the leg that produced `last_error`.
+    //
+    // A transition is judged against the leg the route is leaving, not against the route in
+    // the abstract. Two undeclared peers are the same cost class and native's failover rule
+    // governs between them; a declared-free peer followed by an undeclared one is an
+    // escalation, because the undeclared leg has not been shown to be free either.
+    let mut failed_tier: Option<crate::economic::SpendTier> = None;
     // The route's declared authorization to spend on its own pool.
     //
     // This is evidence the *deployment* supplied, not something the walk infers. When the
@@ -440,11 +447,22 @@ async fn call_first_available<'a>(
         // always describes a pool with no cheaper leg left untried.
         //
         // The opening dispatch's free-first rule is decided above and is not relaxed here.
+        // A transition may only ever cost *more* than the leg it leaves. Between two legs of the
+        // same declared cost class nothing has escalated, so native's own failover rule decides --
+        // that is what makes an all-undeclared deployment able to fail over at all. From a
+        // declared-free leg nothing may be inferred about a later leg that is not also declared
+        // free, so that transition is an escalation and needs the authority a free leg's
+        // affirmative exhaustion would have supplied.
+        //
+        // Authority defeats escalation, which is the point of latching it: once a free leg's
+        // affirmative exhaustion established that the free budget is gone, the transition it
+        // authorizes is exactly the escalation being judged. `grant_covers` is the deployment's
+        // own statement about its pool and defeats the check the same way.
+        let escalates = crate::economic::transition_escalates(failed_tier, tier)
+            && !crate::economic::permits_dispatch(tier, paid_authorized);
         let grant_covers = pool_spend_authorized && tier != crate::economic::SpendTier::Free;
         if !crate::economic::opening_dispatch_allowed(tier, cheaper_behind)
-            || (last_error.is_some()
-                && !grant_covers
-                && !crate::economic::permits_dispatch(tier, paid_authorized))
+            || (last_error.is_some() && escalates && !grant_covers)
         {
             // The all-eligible-domain rule, and the reason it is consulted here rather than
             // after the loop. "Trying a later candidate" is only true if one exists that this
@@ -588,6 +606,7 @@ async fn call_first_available<'a>(
                             reason = reason.as_str(),
                             "model call failed; trying next candidate"
                         );
+                        failed_tier = Some(tier);
                         last_error = Some(error);
                     }
                     // Not routable at all: native's own answer, and no later candidate could

@@ -243,6 +243,43 @@ pub const fn permits_dispatch(tier: SpendTier, paid_authorized: bool) -> bool {
     }
 }
 
+/// The cost rank of a tier, used only to answer whether a transition escalates.
+///
+/// `Free` is the cheapest class. `Unknown` and `Paid` share a rank because neither is proven
+/// free: a route cannot conclude that moving between two possibly-metered legs has left the
+/// money question unchanged in the only direction that matters, but it also cannot claim a new
+/// decision is being made. Collapsing them keeps the rule "does this transition cost strictly
+/// more than the leg it leaves" rather than inventing a total order the deployment never stated.
+const fn cost_rank(tier: SpendTier) -> u8 {
+    match tier {
+        SpendTier::Free => 0,
+        SpendTier::Unknown | SpendTier::Paid => 1,
+    }
+}
+
+/// Whether advancing from a failed leg to a later candidate costs strictly more.
+///
+/// This is the question the route actually needs on a retry, and it is deliberately narrower than
+/// [`permits_dispatch`]. Once a leg has failed for a reason the deployment's own failover policy
+/// considers routable, trying a peer *of the same declared cost class* is not a new spending
+/// decision -- it is what failover means. Judging that transition with [`permits_dispatch`]
+/// instead would refuse every peer of an all-undeclared deployment, so a route that simply had not
+/// priced its targets yet could never fail over at all.
+///
+/// What must never pass is the genuine escalation: a declared-free leg leaving its failure to be
+/// answered by a leg that is not shown to be free. `Unknown` is not free, so `Free -> Unknown` and
+/// `Free -> Paid` are both escalations and both need the authority that only a free leg's
+/// affirmative exhaustion can supply.
+///
+/// `None` means no leg has failed yet, so there is no transition to judge; the opening dispatch
+/// is [`opening_dispatch_allowed`]'s question, not this one.
+pub const fn transition_escalates(from: Option<SpendTier>, to: SpendTier) -> bool {
+    match from {
+        None => false,
+        Some(previous) => cost_rank(to) > cost_rank(previous),
+    }
+}
+
 /// Whether the *opening* dispatch of a route may go to `tier`.
 ///
 /// The opening dispatch is native's choice of candidate, and native choosing it is not authority
@@ -257,14 +294,16 @@ pub const fn permits_dispatch(tier: SpendTier, paid_authorized: bool) -> bool {
 /// fails, the ordinary [`permits_dispatch`] gate governs, because by then the cost question has
 /// evidence behind it.
 ///
-/// Free and unknown costs open freely here: `Unknown` is not a spend claim, and the routes that
-/// must not dispatch an undeclared leg unmettered enforce that through [`permits_dispatch`] on
-/// every later transition. Only a declared `Paid` opening candidate is refused, and only when the
-/// same declaration offers something cheaper.
+/// A free opening candidate always opens. A `Paid` *or undeclared* one opens only when the
+/// declaration offers nothing cheaper behind it. `Unknown` is deferred alongside `Paid` because
+/// the deferral is about what the route can prove, not about what it will be billed: an
+/// undeclared cost is not a statement that the request is free, so opening on it while a declared
+/// free leg sits behind would spend the route's first request on a leg the deployment never
+/// said was cheap -- the exact thing a free-first declaration exists to prevent.
 pub const fn opening_dispatch_allowed(tier: SpendTier, cheaper_alternative_exists: bool) -> bool {
     match tier {
-        SpendTier::Free | SpendTier::Unknown => true,
-        SpendTier::Paid => !cheaper_alternative_exists,
+        SpendTier::Free => true,
+        SpendTier::Unknown | SpendTier::Paid => !cheaper_alternative_exists,
     }
 }
 
@@ -836,13 +875,13 @@ pub fn authorize_terminal(
         return match strict {
             Some(true) => Some("primary_pool_blocked"),
             Some(false) => None,
-            None => {
-                if policy == TerminalPolicy::Capacity || capable.iter().all(|m| quota_blocked(m)) {
-                    Some("primary_pool_blocked")
-                } else {
-                    None
-                }
-            }
+            // Only the capacity policy accepts a block as its evidence. `QuotaOnly` and
+            // `AllowanceOnly` exist precisely to refuse a block: a live admission block is a
+            // statement that the walk could not call the leg, not that its allowance is gone,
+            // and the two must not be substituted for one another. Letting a block satisfy the
+            // strict policies made them authorize on the one signal they were written to
+            // exclude.
+            None => (policy == TerminalPolicy::Capacity).then_some("primary_pool_blocked"),
         };
     }
     let primary_attempts: Vec<&AttemptEvidence> = attempts
@@ -876,6 +915,13 @@ pub fn authorize_terminal(
         .collect();
     for model in capable.iter().filter(|model| dispatchable.contains(model)) {
         if primary_attempts.iter().any(|a| a.model.as_str() == *model) {
+            continue;
+        }
+        // An allowance block is itself an explanation for an unattempted leg: the walk could not
+        // call it, which is why there is no attempt to read. This is the parameter's whole
+        // purpose, and without it a route whose peers were all blocked could never show the
+        // coverage the strict policies ask for.
+        if quota_blocked(model) {
             continue;
         }
         let Some(credential) = credential_of(model) else {
@@ -1311,6 +1357,47 @@ mod tests {
         assert!(opening_dispatch_allowed(SpendTier::Free, false));
         assert!(opening_dispatch_allowed(SpendTier::Free, true));
         assert!(opening_dispatch_allowed(SpendTier::Paid, false));
+        assert!(opening_dispatch_allowed(SpendTier::Unknown, false));
+    }
+
+    /// A transition between two legs of the same declared cost class is native's failover, not a
+    /// new spending decision. This is what lets an all-undeclared deployment fail over at all:
+    /// judging every such hop with `permits_dispatch` refused every peer, so a route that had
+    /// simply not priced its targets yet could never reach a second candidate.
+    #[test]
+    fn a_transition_within_one_cost_class_never_escalates() {
+        for tier in [SpendTier::Free, SpendTier::Unknown, SpendTier::Paid] {
+            assert!(!transition_escalates(Some(tier), tier), "{tier:?} -> {tier:?}");
+        }
+        // Unknown and Paid are the same class: neither is proven free, so moving between them
+        // is not the free-to-metered escalation the rule exists to refuse.
+        assert!(!transition_escalates(Some(SpendTier::Unknown), SpendTier::Paid));
+        assert!(!transition_escalates(Some(SpendTier::Paid), SpendTier::Unknown));
+    }
+
+    /// No failure yet means no transition to judge: the opening dispatch is `opening_dispatch_allowed`'s
+    /// question, and answering `true` here would let this rule silently govern it instead.
+    #[test]
+    fn a_transition_from_no_failure_is_not_an_escalation() {
+        for tier in [SpendTier::Free, SpendTier::Unknown, SpendTier::Paid] {
+            assert!(!transition_escalates(None, tier), "none -> {tier:?}");
+        }
+    }
+
+    /// Leaving a declared-free failure to a leg that is not itself proven free is the one
+    /// escalation the rule must always catch, because only a free leg's exhaustion may buy it.
+    #[test]
+    fn leaving_a_free_failure_for_an_unproven_leg_escalates() {
+        assert!(transition_escalates(Some(SpendTier::Free), SpendTier::Unknown));
+        assert!(transition_escalates(Some(SpendTier::Free), SpendTier::Paid));
+        assert!(!transition_escalates(Some(SpendTier::Free), SpendTier::Free));
+    }
+
+    /// An undeclared opening candidate is deferred beside a free leg for the same reason a paid
+    /// one is: `Unknown` is not a statement that the request is free.
+    #[test]
+    fn an_undeclared_opening_is_deferred_behind_a_free_leg_too() {
+        assert!(!opening_dispatch_allowed(SpendTier::Unknown, true));
         assert!(opening_dispatch_allowed(SpendTier::Unknown, false));
     }
 

@@ -25,6 +25,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -312,7 +313,6 @@ pub(crate) async fn transcriptions(
 }
 
 fn decode_base64(encoded: &str) -> Result<Vec<u8>, ()> {
-    use base64::Engine as _;
     base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|_| ())

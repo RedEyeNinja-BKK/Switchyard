@@ -125,7 +125,7 @@ pub fn to_native(request: CompatibilityDecisionRequest) -> Result<DecisionReques
     }
     Ok(DecisionRequest {
         model: Some(switchyard_protocol::ModelId::from(request.model)),
-        context: request.state,
+        input: request.state,
         questions,
     })
 }

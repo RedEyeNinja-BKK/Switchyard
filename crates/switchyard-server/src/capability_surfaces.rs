@@ -558,7 +558,7 @@ pub(crate) fn unknown_capability(model: &str, available: &[String]) -> Response 
 /// Unreachable from a loaded document - `resolve` always emits at least the primary - but
 /// reached rather than indexed on: an index into an empty list panics inside a handler,
 /// which turns a configuration mistake into a dropped connection with no diagnostic.
-fn no_dispatchable_engine(capability: &ResolvedCapability) -> Response {
+pub(crate) fn no_dispatchable_engine(capability: &ResolvedCapability) -> Response {
     error_body(
         StatusCode::BAD_GATEWAY,
         format!(

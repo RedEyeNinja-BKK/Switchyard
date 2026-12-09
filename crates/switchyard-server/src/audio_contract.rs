@@ -97,7 +97,7 @@ impl PcmContract {
     /// buffer: reversing the buffer would reverse the sample sequence, which is a different
     /// and much more audible error.
     pub fn into_container_order(self, pcm: &[u8]) -> Vec<u8> {
-        if self.order == Self::CONTAINER {
+        if self.order == SampleOrder::CONTAINER {
             return pcm.to_vec();
         }
         let mut out = pcm.to_vec();

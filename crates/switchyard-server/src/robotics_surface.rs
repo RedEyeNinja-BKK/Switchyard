@@ -34,7 +34,7 @@ use crate::capability_admission::{
     contract_error, error_body, release_physical_call, reserve_physical_call_for,
     upstream_contract_error,
 };
-use crate::capability_surfaces::unknown_capability;
+use crate::capability_surfaces::{no_dispatchable_engine, unknown_capability};
 
 /// A spatial question the model can be asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -684,11 +684,14 @@ pub(crate) async fn spatial(
         );
     }
 
-    let client = match state.capability_http(capability.timeout_seconds) {
+    let Some(primary) = capability.targets.first() else {
+        return no_dispatchable_engine(&capability);
+    };
+    let client = match state.capability_http_for(primary.timeout_seconds) {
         Ok(client) => client,
         Err(message) => return contract_error(StatusCode::BAD_GATEWAY, message),
     };
-    let credential = match &capability.api_key_env {
+    let credential = match &primary.api_key_env {
         None => None,
         Some(variable) => match std::env::var(variable) {
             Ok(value) if !value.trim().is_empty() => Some(value),
@@ -706,18 +709,18 @@ pub(crate) async fn spatial(
 
     // One caller request is one physical call: the model has no fan-out and no batch form
     // on this surface.
-    let ticket = match reserve_physical_call_for(&capability, estimated_tokens) {
+    let ticket = match reserve_physical_call_for(&capability, primary, 0, estimated_tokens) {
         Ok(ticket) => ticket,
         Err(refusal) => return *refusal,
     };
-    let mut builder = client.post(&capability.url).json(&payload);
+    let mut builder = client.post(&primary.url).json(&payload);
     if let Some(credential) = &credential {
         builder = builder.header("x-goog-api-key", credential);
     }
     let response = match builder.send().await {
         Ok(response) => response,
         Err(error) => {
-            release_physical_call(&capability, &ticket);
+            release_physical_call(primary, &ticket);
             return contract_error(
                 StatusCode::BAD_GATEWAY,
                 format!("capability {} is unreachable: {}", capability.id, error),
@@ -728,7 +731,7 @@ pub(crate) async fn spatial(
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let body = response.bytes().await.unwrap_or_default();
     if !status.is_success() {
-        release_physical_call(&capability, &ticket);
+        release_physical_call(primary, &ticket);
         return error_body(
             status,
             format!(

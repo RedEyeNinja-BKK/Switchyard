@@ -13,22 +13,22 @@
 //! One session reserves one unit of the capability's minute/daily budgets when it connects;
 //! input frames are charged as they cross the boundary.
 
+use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path, State, WebSocketUpgrade};
-use axum::http::{StatusCode, Uri};
-use axum::response::{IntoResponse, Response};
-use futures::sink::SinkExt;
-use futures::stream::StreamExt;
+use axum::http::StatusCode;
+use axum::response::Response;
+use futures_util::sink::SinkExt;
+use futures_util::stream::StreamExt;
 use serde_json::json;
-use switchyard_llm_client::PacingError;
 use switchyard_llm_client::PacingTicket;
-use switchyard_runner::capability::{CapabilityFormat, ResolvedCapability};
+use switchyard_runner::capability::{CapabilityFormat, CapabilityTarget, ResolvedCapability};
+use tokio_tungstenite::tungstenite;
 
 use crate::ServerState;
 use crate::capability_admission::{
-    contract_error, error_body, release_physical_call, reserve_physical_call,
-    upstream_contract_error,
+    contract_error, release_physical_call, reserve_physical_call, upstream_contract_error,
 };
-use crate::capability_surfaces::unknown_capability;
+use crate::capability_surfaces::{no_dispatchable_engine, unknown_capability};
 
 /// `WebSocket /v1/live/{capability_id}`.
 ///
@@ -62,32 +62,38 @@ pub(crate) async fn live_websocket(
         return upstream_contract_error(&capability, "credential unavailable");
     };
 
+    // A Live session is dispatched to one engine, its first, so the reservation is charged
+    // to that engine's budgets and released against the same one. Reserving against the
+    // capability instead would leave the later release with no target to credit.
+    let Some(primary) = capability.targets.first().cloned() else {
+        return no_dispatchable_engine(&capability);
+    };
+
     // One session reserves one unit of the capability's budgets: a session is one physical
     // connection, and the caller pays for it whether or not they send a frame.
-    let ticket = match reserve_physical_call(&capability, 0) {
+    let ticket = match reserve_physical_call(&capability, &primary, 0, 0) {
         Ok(ticket) => ticket,
         Err(refusal) => return *refusal,
     };
 
-    let google_url = upstream_ws_url(&capability, &api_key);
+    let google_url = upstream_ws_url(&primary, &api_key);
     let setup = build_setup(&capability);
 
-    ws.on_upgrade(move |client_socket| {
-        let capability = capability.clone();
-        let ticket = ticket.clone();
-        async move {
-            live_session(client_socket, &google_url, &setup, capability, ticket).await;
-        }
+    ws.on_upgrade(move |client_socket| async move {
+        live_session(client_socket, &google_url, &setup, capability, primary, ticket).await;
     })
 }
 
 /// The full upstream WebSocket URL, carrying the server-owned key as `key=`.
-fn upstream_ws_url(capability: &ResolvedCapability, api_key: &str) -> String {
-    let scheme_and_host = capability
+///
+/// The key travels here rather than in a frame because Google authenticates the handshake;
+/// it is built from the resolved target so the endpoint is the one configuration named.
+fn upstream_ws_url(primary: &CapabilityTarget, api_key: &str) -> String {
+    let scheme_and_host = primary
         .url
         .strip_prefix("https://")
         .map(|rest| format!("wss://{rest}"))
-        .unwrap_or_else(|| capability.url.clone());
+        .unwrap_or_else(|| primary.url.clone());
     format!("{scheme_and_host}?key={api_key}")
 }
 
@@ -139,49 +145,44 @@ fn build_setup(capability: &ResolvedCapability) -> serde_json::Value {
 
 /// Runs one bridged Live session between the caller's WebSocket and Google's.
 async fn live_session(
-    client_socket: axum::extract::ws::WebSocket,
+    client_socket: WebSocket,
     google_url: &str,
     setup: &serde_json::Value,
     capability: ResolvedCapability,
+    primary: CapabilityTarget,
     ticket: Option<PacingTicket>,
 ) {
-    let google_uri: Uri = match google_url.parse() {
-        Ok(uri) => uri,
+    // Connect to Google and send the setup as the first frame. `connect_async` performs the
+    // handshake itself, so the URL is passed whole rather than parsed here; parsing it first
+    // would only re-encode the credential into a second owned string.
+    let (mut google_ws, _response) = match tokio_tungstenite::connect_async(google_url).await {
+        Ok((ws, response)) => (ws, response),
         Err(error) => {
+            // The cause is kept off the client-visible path: the URL carries the server's
+            // own key, so it must never be rendered into a response.
             tracing::error!(
-                "live {}: cannot parse upstream URL {google_url}: {error}",
+                "live {}: cannot connect to upstream Live endpoint: {error}",
                 capability.id
             );
-            release_physical_call(&capability, &ticket);
+            release_physical_call(&primary, &ticket);
             return;
         }
     };
 
-    // Connect to Google and send the setup as the first frame.
-    let (mut google_ws, _response) =
-        match tokio_tungstenite::connect_async(google_uri.to_string()).await {
-            Ok((ws, response)) => (ws, response),
-            Err(error) => {
-                tracing::error!("live {}: cannot connect to Google: {error}", capability.id);
-                release_physical_call(&capability, &ticket);
-                return;
-            }
-        };
-
     // Send setup as the first frame.
     let setup_text = serde_json::to_string(setup).unwrap();
     tracing::debug!(
-        "live {}: sending setup to Google: {}",
+        "live {}: sending setup to upstream: {}",
         capability.id,
         setup_text
     );
     if google_ws
-        .send(tungstenite::Message::Text(setup_text.clone()))
+        .send(tungstenite::Message::Text(setup_text.clone().into()))
         .await
         .is_err()
     {
-        tracing::error!("live {}: cannot send setup to Google", capability.id);
-        release_physical_call(&capability, &ticket);
+        tracing::error!("live {}: cannot send setup upstream", capability.id);
+        release_physical_call(&primary, &ticket);
         return;
     }
 
@@ -191,65 +192,45 @@ async fn live_session(
     // Client → Google: forward every caller frame as-is.
     let client_to_google = async {
         while let Some(Ok(message)) = client_rx.next().await {
-            match message {
-                axum::extract::ws::Message::Text(text) => {
-                    if google_tx
-                        .send(tungstenite::Message::Text(text.to_string()))
-                        .await
-                        .is_err()
-                    {
-                        tracing::warn!(
-                            "live {}: cannot forward client text frame to Google",
-                            capability.id
-                        );
-                        break;
-                    }
+            let forwarded = match message {
+                Message::Text(text) => {
+                    tungstenite::Message::Text(text.as_str().to_owned().into())
                 }
-                axum::extract::ws::Message::Binary(bytes) => {
-                    if google_tx
-                        .send(tungstenite::Message::Binary(bytes.to_vec()))
-                        .await
-                        .is_err()
-                    {
-                        tracing::warn!(
-                            "live {}: cannot forward client binary frame to Google",
-                            capability.id
-                        );
-                        break;
-                    }
-                }
-                axum::extract::ws::Message::Close(_) => break,
-                axum::extract::ws::Message::Ping(_) | axum::extract::ws::Message::Pong(_) => {}
+                Message::Binary(bytes) => tungstenite::Message::Binary(bytes),
+                // The transport answers ping and pong on both legs, so forwarding them would
+                // duplicate a heartbeat the peer has already had acknowledged. A close frame
+                // ends this direction; the other one is cancelled by the select below.
+                Message::Close(_) | Message::Ping(_) | Message::Pong(_) => break,
+            };
+            if google_tx.send(forwarded).await.is_err() {
+                tracing::warn!(
+                    "live {}: cannot forward a caller frame upstream",
+                    capability.id
+                );
+                break;
             }
         }
     };
 
-    // Google → client: forward every server frame as-is.
+    // Upstream → client: forward every server frame as-is.
     let google_to_client = async {
         while let Some(Ok(message)) = google_rx.next().await {
-            match message {
-                tungstenite::Message::Text(text) => {
-                    if client_tx
-                        .send(axum::extract::ws::Message::Text(text.into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                tungstenite::Message::Binary(bytes) => {
-                    if client_tx
-                        .send(axum::extract::ws::Message::Binary(bytes.into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+            let forwarded = match message {
+                tungstenite::Message::Text(text) => Message::Text(text.as_str().to_owned().into()),
+                tungstenite::Message::Binary(bytes) => Message::Binary(bytes),
+                // `Frame` is never yielded to a reader, and the heartbeat is answered by the
+                // transport; only a close ends the bridge.
                 tungstenite::Message::Close(_)
                 | tungstenite::Message::Ping(_)
                 | tungstenite::Message::Pong(_)
                 | tungstenite::Message::Frame(_) => break,
+            };
+            if client_tx.send(forwarded).await.is_err() {
+                tracing::warn!(
+                    "live {}: cannot forward an upstream frame to the caller",
+                    capability.id
+                );
+                break;
             }
         }
     };
@@ -260,10 +241,12 @@ async fn live_session(
     }
 
     tracing::debug!("live {}: session ended", capability.id);
-    // Best-effort close of the Google session via the sender half; the caller side is
+    // Best-effort close of the upstream session via the sender half; the caller side is
     // closed by axum when the upgrade future returns.
     let _ = google_tx.close().await;
-    release_physical_call(&capability, &ticket);
+    // Released against the same target the session was reserved on, so the credit lands on
+    // the budget the charge came from.
+    release_physical_call(&primary, &ticket);
 }
 
 
@@ -316,7 +299,16 @@ mod tests {
     #[test]
     fn upstream_url_carries_the_key_as_query() {
         let capability = live_capability();
-        let url = upstream_ws_url(&capability, "server-key-123");
+        let primary = CapabilityTarget {
+            client: capability.client.clone(),
+            format: capability.format,
+            url: capability.url.clone(),
+            model: capability.model.clone(),
+            api_key_env: capability.api_key_env.clone(),
+            timeout_seconds: capability.timeout_seconds,
+            budget: None,
+        };
+        let url = upstream_ws_url(&primary, "server-key-123");
         assert!(
             url.starts_with("wss://"),
             "must upgrade https to wss: {url}"

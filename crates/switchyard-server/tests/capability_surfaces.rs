@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use axum::response::{IntoResponse, Response};
 // Aliased because this module also defines a `post` helper that issues one request; the
 // router's method constructor and that helper would otherwise share one name.
 use axum::routing::post as post_route;
@@ -21,6 +20,7 @@ use axum::{Json, Router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use switchyard_server::{build_switchyard_router, config::load_server_state};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
@@ -87,37 +87,41 @@ struct TruncatedEngine {
 }
 
 impl TruncatedEngine {
-    async fn start(status: StatusCode) -> TestResult<Self> {
-        // The handler must be `Clone`, so the body factory is shared behind an `Arc` and
-        // rebuilt per call. Capturing one stream by move would make the closure `FnOnce`,
-        // which axum will not accept as a handler.
-        let make_body: Arc<dyn Fn() -> axum::body::Body + Send + Sync> = Arc::new(|| {
-            // One data frame, then an error: the first chunk is delivered so a caller that
-            // read only the head would see a plausible partial answer.
-            let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = vec![
-                Ok(axum::body::Bytes::from_static(b"{\"data\":[{\"index\":0,")),
-                Err(std::io::Error::other("connection reset mid-body")),
-            ];
-            axum::body::Body::from_stream(futures_util::stream::iter(chunks))
-        });
-        let handler = {
-            let make_body = Arc::clone(&make_body);
-            move || {
-                let make_body = Arc::clone(&make_body);
-                async move {
-                    (
-                        status,
-                        [("content-type", "application/json")],
-                        make_body(),
-                    )
-                        .into_response()
-                }
-            }
-        };
-        let app = Router::new().route("/v1/embeddings", post_route(handler));
+    /// A raw TCP peer that writes a complete 200 head and then truncates the body.
+    ///
+    /// This deliberately is not an axum route with a failing body stream. When a body
+    /// stream yields an error, hyper RESETS the connection, and a reset can discard a
+    /// response head that is still in flight — so the client reports a transport failure
+    /// during the request and the body-read path is never entered at all. Writing the
+    /// head by hand, promising more bytes than are sent, and then closing the write side
+    /// produces the state this test is about: the caller holds a 200 with a partial body,
+    /// so the failure can only be attributed to the read.
+    async fn start(_status: StatusCode) -> TestResult<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let root = format!("http://{}", listener.local_addr()?);
-        let task = tokio::spawn(async move { axum::serve(listener, app).await });
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await?;
+                tokio::spawn(async move {
+                    // Consume the request head so the client is never blocked writing it.
+                    let mut request = [0u8; 4096];
+                    let _ = socket.read(&mut request).await;
+                    // Declare 1000 bytes, deliver 21, then send FIN: the caller reads the
+                    // head and a plausible prefix, then hits end-of-file mid-body.
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\n\
+                              content-type: application/json\r\n\
+                              content-length: 1000\r\n\
+                              \r\n\
+                              {\"data\":[{\"index\":0,",
+                        )
+                        .await;
+                    let _ = socket.flush().await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
         Ok(Self { root, task })
     }
 }

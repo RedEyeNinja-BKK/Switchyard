@@ -786,7 +786,7 @@ impl CountingEngine {
                     .into_response()
             }
         };
-        let app = Router::new().route("/embed", post(handler));
+        let app = Router::new().route("/embed", post_route(handler));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let root = format!("http://{}", listener.local_addr()?);
         let task = tokio::spawn(async move { axum::serve(listener, app).await });

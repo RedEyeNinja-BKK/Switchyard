@@ -7,6 +7,14 @@ use switchyard_runner::Runner;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+// Every target here is a `wiremock` server on loopback: the fixture costs nothing to call, so
+// each one declares `spend_tier = "free"`. Without the declaration the tier is `Unknown`, and
+// `permits_dispatch` admits an unknown tier only once the request has already established
+// authority to spend. The stage fallback this test exercises is a dispatch to a *later*
+// candidate after the efficient leg returns 503 -- and a 503 establishes no authority to buy
+// anything, so the capable leg would be refused at admission for a cost reason that has nothing
+// to do with the routing behaviour under test. The assertion stays exactly as the upstream test
+// wrote it; only the fixture stops claiming the mocks are billable.
 #[tokio::test]
 async fn profile_judges_and_fallback_prompts() -> Result<(), Box<dyn std::error::Error>> {
     for (profile, inner_score) in [
@@ -23,10 +31,10 @@ format = "openai_chat"
 base_url = "{}/v1"
 max_retries = 0
 [targets]
-judge = {{ id = "judge", llm_client = "local" }}
-strong = {{ id = "strong", llm_client = "local" }}
-weak = {{ id = "weak", llm_client = "local" }}
-inner = {{ id = "inner", llm_client = "local" }}
+judge = {{ id = "judge", llm_client = "local", spend_tier = "free" }}
+strong = {{ id = "strong", llm_client = "local", spend_tier = "free" }}
+weak = {{ id = "weak", llm_client = "local", spend_tier = "free" }}
+inner = {{ id = "inner", llm_client = "local", spend_tier = "free" }}
 [routes.auto]
 id = "auto"
 type = "composite"

@@ -470,8 +470,10 @@ pub(crate) fn verified_audio_output(
         is_container,
     } = parsed;
 
-    // Establish the samples and the contract that actually describes them.
-    let (samples, actual, output_mime) = if is_container {
+    // Establish the samples and the contract that actually describes them. `audio_len` is the
+    // size of the SAMPLE payload, not of the reply: a container reply carries 44 bytes of
+    // header, so testing the reply's length would call an empty stream non-empty.
+    let (samples, actual, output_mime, audio_len) = if is_container {
         // Parsing is what makes this a validation rather than a relay. It refuses a bad RIFF
         // signature, a missing or short `fmt `, a non-PCM subformat, a data chunk that is not a
         // whole number of frames, and an empty data chunk.
@@ -480,12 +482,13 @@ pub(crate) fn verified_audio_output(
         // parsed samples under an `audio/wav` label would serve headerless PCM that every
         // decoder reads as a broken file, and the label would be the only thing claiming
         // otherwise. Re-emit from the parsed samples so the header describes these bytes.
+        let len = samples.len();
         let (bytes, mime) = if want_container {
             (wav_from_pcm(&samples, inner), "audio/wav")
         } else {
             (samples, "audio/pcm;codec=pcm_s16le")
         };
-        (bytes, inner, mime)
+        (bytes, inner, mime, len)
     } else {
         if pcm.is_empty() {
             return Err("audio part carries no samples".to_string());
@@ -499,7 +502,7 @@ pub(crate) fn verified_audio_output(
         }
         if want_container {
             let bytes = wav_from_pcm(pcm, contract);
-            (bytes, contract, "audio/wav")
+            (bytes, contract, "audio/wav", pcm.len())
         } else {
             // Raw in, raw out: the samples are already what the caller asked for, but the
             // label still has to state their real order.
@@ -508,7 +511,7 @@ pub(crate) fn verified_audio_output(
                 SampleOrder::BigEndian => "audio/L16",
                 SampleOrder::LittleEndian => "audio/pcm;codec=pcm_s16le",
             };
-            (pcm.to_vec(), contract, mime)
+            (pcm.to_vec(), contract, mime, pcm.len())
         }
     };
 
@@ -523,7 +526,7 @@ pub(crate) fn verified_audio_output(
             actual.sample_rate
         ));
     }
-    if samples.is_empty() {
+    if audio_len == 0 {
         return Err("audio carries no samples".to_string());
     }
     if actual.channels != 1 {

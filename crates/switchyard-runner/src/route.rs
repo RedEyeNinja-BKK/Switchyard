@@ -602,7 +602,35 @@ impl Route {
         )
     }
 
-    /// Executes the configured route without consuming or proxying streamed responses.
+    /// The per-target gate for one request, as a reusable predicate.
+    ///
+    /// Every path that physically dispatches applies this, not only [`Self::execute`]: an
+    /// admission rule enforced on one path and not another is a rule the other path opts
+    /// out of. A target with no declaration is retained — absence states nothing, which
+    /// permits a text request, and `unsupported_capability` is simply not consulted for it —
+    /// so completeness of the map is what the gate's protection actually rests on. A declared
+    /// `vision = false` refuses images, `video` is refused unless explicitly `true`, and
+    /// `tool_calling = false` refuses tools; those are the refusals an absent entry loses.
+    ///
+    /// `Copy` is part of the return contract, not an incidental property. The terminal walk
+    /// narrows once per tier, so a caller restricted to one use would be forced to derive a
+    /// second gate — and two gates are exactly how a rule ends up enforced on one path and
+    /// not another. It holds because every capture is a shared reference.
+    fn admits<'a>(
+        request: &'a Request,
+        capabilities: &'a HashMap<ModelId, ModelCapabilities>,
+    ) -> impl Fn(&ModelId) -> bool + Copy + 'a {
+        move |model: &ModelId| match capabilities.get(model) {
+            Some(declared) => request_fit::unsupported_capability(
+                *declared,
+                &request.llm_request,
+                request.raw_request.as_ref().unwrap_or(&Value::Null),
+            )
+            .is_none(),
+            None => true,
+        }
+    }
+
     /// Executes the configured route without consuming or proxying streamed responses.
     ///
     /// The primary lane is always tried first, exactly as native does. A terminal declaration
@@ -633,19 +661,7 @@ impl Route {
         // pool may receive it. A member that declared itself unable to accept the request is
         // not a candidate, and skipping it is a routing fact rather than a failure: the walk
         // continues to a member that can, and reports no candidate only when none can.
-        //
-        // A target with no declaration is retained. Absence states nothing, which permits a
-        // text request — and `unsupported_capability` still refuses video and audio for it,
-        // because those are the media where silence is not permission.
-        let admit = |model: &ModelId| match self.target_capabilities.get(model) {
-            Some(capabilities) => request_fit::unsupported_capability(
-                *capabilities,
-                &request.llm_request,
-                request.raw_request.as_ref().unwrap_or(&Value::Null),
-            )
-            .is_none(),
-            None => true,
-        };
+        let admit = Self::admits(&request, &self.target_capabilities);
         let lane = self.select_lane(&request)?;
         // The caller-owned buffer: it survives the failed walk, which is the only reason the
         // terminal question can be asked at all.
@@ -736,11 +752,21 @@ impl Route {
     /// Completes routing-time calls without serving a post-routing completion.
     pub async fn decide(&self, request: Request) -> Result<RoutingOutcome, RunnerError> {
         let lane = self.select_lane(&request)?;
+        // Routing-time calls are physical dispatches too. The judge and any coordinator a
+        // classifier reaches must be judged by the same capability gate as a completion
+        // candidate, or a mixed-modality request could be decided by a target that could
+        // neither be asked nor charged for it.
+        // Narrowing happens before `request` moves into the call: the predicate borrows it,
+        // and `decide` consumes it by value.
+        let models = {
+            let admit = Self::admits(&request, &self.target_capabilities);
+            Arc::new((*lane.models).clone().retaining_targets(admit))
+        };
         switchyard_llm_client::decide(
             Arc::clone(&lane.algorithm),
             lane.clients.clone(),
             request,
-            Arc::clone(&lane.models),
+            models,
         )
         .await
         .map_err(RunnerError::from)
@@ -763,14 +789,30 @@ impl Route {
         match &self.infra {
             Some(policy) => {
                 let lane = self.select_lane(&outcome.request)?;
-                if outcome.selected_model_ids.iter().any(|model| {
-                    !lane
-                        .models
-                        .models_for(&switchyard_protocol::Category::Any)
-                        .contains(model)
-                }) {
+                let admit = Self::admits(&outcome.request, &self.target_capabilities);
+                if outcome
+                    .selected_model_ids
+                    .iter()
+                    .any(|model| {
+                        !lane
+                            .models
+                            .models_for(&switchyard_protocol::Category::Any)
+                            .contains(model)
+                    })
+                {
                     return Err(LlmClientError::InvalidRequest {
                         message: "target requirements changed after the routing decision".into(),
+                    }
+                    .into());
+                }
+                // A target that became unable to accept this request between the decision and
+                // the dispatch must not be queued for it. Refused on the same terms the
+                // dispatcher applies, so the queue never holds work the gate below would
+                // reject.
+                if outcome.selected_model_ids.iter().any(|model| !admit(model)) {
+                    return Err(LlmClientError::InvalidRequest {
+                        message: "target cannot accept this request after the routing decision"
+                            .into(),
                     }
                     .into());
                 }
@@ -794,11 +836,15 @@ impl Route {
         client: Arc<dyn RoutedLlmClient>,
     ) -> Result<RoutingOutcome, RunnerError> {
         let lane = self.select_lane(&request)?;
+        let models = {
+            let admit = Self::admits(&request, &self.target_capabilities);
+            Arc::new((*lane.models).clone().retaining_targets(admit))
+        };
         switchyard_llm_client::decide(
             Arc::clone(&lane.algorithm),
             ClientRouter::single(client),
             request,
-            Arc::clone(&lane.models),
+            models,
         )
         .await
         .map_err(RunnerError::from)
@@ -819,6 +865,14 @@ impl Route {
         }
         .as_ref()
         .ok_or(RunnerError::AuxiliaryUnsupported)?;
+        // An auxiliary operation is a physical dispatch to one pinned target. Counting
+        // another model's tokens, or compacting another model's history, is a call made
+        // against that model's own limits, so the same capability gate applies before the
+        // request leaves. Refused rather than skipped: this path has no alternate to walk to.
+        let admit = Self::admits(&request, &self.target_capabilities);
+        if !admit(&target.model) {
+            return Err(RunnerError::AuxiliaryUnsupported);
+        }
         target
             .client
             .call_auxiliary(&target.model, request, operation)

@@ -727,20 +727,34 @@ impl RouteConfig {
 
     /// Every target this route can call, as (declared name, capabilities).
     ///
-    /// Routing targets and eligibility alternatives both count: an alternative is dispatched
-    /// to like any other member, so leaving it out would let a request reach a target the
-    /// filter never judged.
+    /// Routing targets, judge-only targets and eligibility alternatives all count. An
+    /// alternative is dispatched to like any other member, so leaving it out would let a
+    /// request reach a target the candidate filter never judged: the filter treats a name
+    /// it does not find as "declared nothing", which admits the request. The terminal tiers
+    /// are added by the caller, because they are built after this map and are reached on the
+    /// same terms as the primary pool.
+    ///
+    /// The key is the target NAME, the routing key the walk iterates. `target.id` is the
+    /// provider model and would key every lookup to nothing.
     fn target_capabilities<'a>(
         &'a self,
         targets: &'a BTreeMap<String, TargetConfig>,
     ) -> impl Iterator<Item = (&'a str, ModelCapabilities)> + 'a {
-        self.callable_target_names()
-            .into_iter()
-            .filter_map(move |name| {
-                targets
-                    .get(name)
-                    .map(|target| (name, target.capabilities()))
-            })
+        let mut names = self.callable_target_names();
+        if let Some(eligibility) = &self.eligibility {
+            names.extend(
+                eligibility
+                    .target_alternatives
+                    .values()
+                    .flatten()
+                    .map(String::as_str),
+            );
+        }
+        names.into_iter().filter_map(move |name| {
+            targets
+                .get(name)
+                .map(|target| (name, target.capabilities()))
+        })
     }
 
     fn callable_target_names(&self) -> Vec<&str> {
@@ -1283,14 +1297,14 @@ impl DeploymentConfig {
             // The per-target declarations the candidate filter reads. Keyed by the target
             // NAME, which is the routing key the walk iterates — `target.id` is the provider
             // model and would key every lookup to nothing. A target that declared nothing is
-            // simply absent, which narrows nothing.
-            let target_capabilities = config
+            // simply absent, which narrows nothing. The terminal tiers add their own names
+            // below, once they are resolved.
+            let mut target_capabilities: HashMap<ModelId, ModelCapabilities> = config
                 .target_capabilities(&self.targets)
                 .map(|(name, declared)| (ModelId::from(name), declared))
                 .collect();
             let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets)
-                .with_infra(config.infra.clone())
-                .with_target_capabilities(target_capabilities);
+                .with_infra(config.infra.clone());
             // A policy with no leg to govern reads as a guarantee it cannot provide: the
             // operator sees "availability" and believes a boundary is enforced, while the route
             // has nowhere to cross to. Refused before the declaration is read, so the two can
@@ -1335,6 +1349,20 @@ impl DeploymentConfig {
                         subagents: None,
                     };
                     let names = spec.callable_target_names();
+                    // A terminal member is dispatched to exactly like a primary candidate, so
+                    // it needs a capability entry on the same terms. Without this the filter
+                    // finds no declaration, reads that as "narrows nothing" and admits a
+                    // request the tier's member cannot accept - the escalation would then
+                    // smuggle a mixed-modality request past the gate the primary pool
+                    // correctly refused. Inserted here rather than in the route's own map
+                    // because a tier's members are named by the declaration, not by the
+                    // primary algorithm.
+                    for name in &names {
+                        if let Some(target) = self.targets.get(*name) {
+                            target_capabilities
+                                .insert(ModelId::from(*name), target.capabilities());
+                        }
+                    }
                     let targets = self.resolve_named_targets(&names)?;
                     let decisions = self.resolve_decision_targets(
                         route_name,
@@ -1393,6 +1421,11 @@ impl DeploymentConfig {
                     vec![primary_models.clone()],
                 );
             }
+            // Attached after the terminal block so the map covers every name this route can
+            // physically dispatch to: primary candidates, judge-only targets, eligibility
+            // alternatives and terminal-tier members. The candidate filter is the only reader,
+            // and a name absent from this map is admitted rather than refused.
+            route = route.with_target_capabilities(target_capabilities);
             if let Some(eligibility) = &config.eligibility {
                 let policy = EligibilityPolicy::new(
                     eligibility.require_explicit_requirements,

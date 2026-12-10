@@ -530,20 +530,28 @@ impl Route {
     ///   said about its allowance;
     /// * declared group membership, which is the route's own statement of its allowance domains.
     ///
-    /// `capable` comes from the lane's own model set, so a request whose category selects
-    /// nothing is never terminal-worthy: an empty capable set is a request-fit fact, and the
-    /// policy refuses it by construction.
+    /// `capable` is the lane's model set AFTER the per-target gate has run, which is the set the
+    /// walk was allowed to try. The un-narrowed lane would be the wrong set in both directions:
+    /// a member withheld for this request still counts as pool membership, so its absence from
+    /// the attempt record reads as a coverage gap the trace cannot explain, and a pool the gate
+    /// emptied is not empty, so the policy's "nothing could serve this request even with
+    /// unlimited capacity" refusal never fires and a paid leg is bought for a request the free
+    /// pool never had a chance at.
+    ///
+    /// A request whose category selects nothing, or whose every member the gate withheld, is
+    /// never terminal-worthy: an empty capable set is a request-fit fact, and the policy refuses
+    /// it by construction.
     ///
     /// A route that declares no groups is one domain over its capable set, which is the
     /// strongest statement its configuration supports.
     fn terminal_authorization(
         &self,
         tier: &TerminalTiers,
-        lane: &ExecutionLane,
+        admitted: &RuntimeModels,
         trace: &switchyard_llm_client::AttemptTrace,
         domains: &[Vec<ModelId>],
     ) -> Option<&'static str> {
-        self.terminal_authorization_under(tier.policy, lane, trace, domains)
+        self.terminal_authorization_under(tier.policy, admitted, trace, domains)
     }
 
     /// [`Self::terminal_authorization`] under an explicit boundary policy.
@@ -555,11 +563,11 @@ impl Route {
     fn terminal_authorization_under(
         &self,
         policy: TerminalPolicy,
-        lane: &ExecutionLane,
+        admitted: &RuntimeModels,
         trace: &switchyard_llm_client::AttemptTrace,
         domains: &[Vec<ModelId>],
     ) -> Option<&'static str> {
-        let capable_models = lane.models.models_for(&switchyard_protocol::Category::Any);
+        let capable_models = admitted.models_for(&switchyard_protocol::Category::Any);
         let capable: Vec<&str> = capable_models.iter().map(ModelId::as_str).collect();
         // The walk has ended, so every capable target is dispatchable in the sense the policy
         // asks about: what stopped a target being tried is in the trace, not a live block this
@@ -671,6 +679,11 @@ impl Route {
         // continues to a member that can, and reports no candidate only when none can.
         let admit = Self::admits(&request, &self.target_capabilities);
         let lane = self.select_lane(&request)?;
+        // The pool this request may actually use. Bound once and shared by dispatch and by the
+        // terminal claim below: the two must judge the same set, or the claim is made about a
+        // pool the walk was never allowed to try. `retaining_targets` consumes its receiver, so
+        // the narrowed lane is built here rather than at each use.
+        let admitted = Arc::new((*lane.models).clone().retaining_targets(admit));
         // The caller-owned buffer: it survives the failed walk, which is the only reason the
         // terminal question can be asked at all.
         let mut trace = switchyard_llm_client::AttemptTrace::default();
@@ -678,7 +691,7 @@ impl Route {
             Arc::clone(&lane.algorithm),
             lane.clients.clone(),
             request.clone(),
-            Arc::new((*lane.models).clone().retaining_targets(admit)),
+            Arc::clone(&admitted),
             observer.clone(),
             &mut trace,
         )
@@ -699,8 +712,18 @@ impl Route {
             }
             Err(error) => RunnerError::Algorithm(error),
         };
-        // The entry claim is the route's own policy over the primary pool.
-        let mut authorization = self.terminal_authorization(tiers, &lane, &trace, &self.domains);
+        // The entry claim is the route's own policy over the primary pool. It is judged on the
+        // narrowed set, because that is the pool this request could reach: a member the gate
+        // withheld was never a candidate, so its absence from the attempt record is the gate's
+        // decision rather than a gap in coverage, and a pool emptied entirely by the gate is a
+        // request-fit fact that refuses the claim by construction.
+        let mut authorization =
+            self.terminal_authorization(tiers, &admitted, &trace, &self.domains);
+        // The narrowed view of the tier just walked. Each boundary is judged on the set that
+        // tier's own walk was allowed to try, for the same reason the entry claim is: a member
+        // withheld for this request was never a candidate, so judging it as pool membership
+        // turns the gate's own decision into an unexplained coverage gap.
+        let mut tier_admitted = admitted;
         for (index, tier) in tiers.lanes.iter().enumerate() {
             if index > 0 {
                 // Judge the tier just left, on that tier's own attempts. `trace` currently holds
@@ -710,7 +733,7 @@ impl Route {
                 // is judged whole.
                 authorization = self.terminal_authorization_under(
                     tiers.policy_leaving(index - 1),
-                    &tiers.lanes[index - 1],
+                    &tier_admitted,
                     &trace,
                     &[],
                 );
@@ -729,12 +752,16 @@ impl Route {
             let mut tier_trace = switchyard_llm_client::AttemptTrace::default();
             // A terminal tier is judged by the same per-target gate as the primary pool: a
             // member that cannot accept this request is not a candidate here either, so an
-            // escalation cannot smuggle in a target the pool above correctly refused.
+            // escalation cannot smuggle in a target the pool above correctly refused. The
+            // narrowed set is bound so the NEXT boundary judges exactly what this tier could
+            // reach, rather than the declaration it was built from.
+            let narrowed = Arc::new((*tier.models).clone().retaining_targets(admit));
+            tier_admitted = Arc::clone(&narrowed);
             let attempt = switchyard_llm_client::run_with_trace(
                 Arc::clone(&tier.algorithm),
                 tier.clients.clone(),
                 request.clone(),
-                Arc::new((*tier.models).clone().retaining_targets(admit)),
+                narrowed,
                 observer.clone(),
                 &mut tier_trace,
             )

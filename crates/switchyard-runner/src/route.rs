@@ -606,11 +606,16 @@ impl Route {
     ///
     /// Every path that physically dispatches applies this, not only [`Self::execute`]: an
     /// admission rule enforced on one path and not another is a rule the other path opts
-    /// out of. A target with no declaration is retained — absence states nothing, which
-    /// permits a text request, and `unsupported_capability` is simply not consulted for it —
-    /// so completeness of the map is what the gate's protection actually rests on. A declared
-    /// `vision = false` refuses images, `video` is refused unless explicitly `true`, and
-    /// `tool_calling = false` refuses tools; those are the refusals an absent entry loses.
+    /// out of.
+    ///
+    /// A name missing from the map is a target that cannot declare at all — `[decision_targets]`
+    /// carries no capability fields, so its judges are absent by construction — and it is
+    /// judged on the empty declaration rather than admitted outright. Admitting it was wrong in
+    /// the one direction that matters: an unknown target then accepted video, which a target
+    /// that declared nothing refuses. Refusing it would take the judge and the text-only legacy
+    /// lanes down. The empty declaration answers both — text and images behave exactly as they
+    /// always have, and a medium nobody declared capable is refused. Audio stays undecided here
+    /// by design: it travels on its own lanes and is not this predicate's question.
     ///
     /// `Copy` is part of the return contract, not an incidental property. The terminal walk
     /// narrows once per tier, so a caller restricted to one use would be forced to derive a
@@ -620,14 +625,17 @@ impl Route {
         request: &'a Request,
         capabilities: &'a HashMap<ModelId, ModelCapabilities>,
     ) -> impl Fn(&ModelId) -> bool + Copy + 'a {
-        move |model: &ModelId| match capabilities.get(model) {
-            Some(declared) => request_fit::unsupported_capability(
-                *declared,
+        move |model: &ModelId| {
+            // An undeclared target is characterised as having declared nothing, not as unknown:
+            // absent fields already mean "states nothing" on every target that has an entry, so
+            // reading an absent *entry* the same way is one rule instead of two.
+            let declared = capabilities.get(model).copied().unwrap_or_default();
+            request_fit::unsupported_capability(
+                declared,
                 &request.llm_request,
                 request.raw_request.as_ref().unwrap_or(&Value::Null),
             )
-            .is_none(),
-            None => true,
+            .is_none()
         }
     }
 
@@ -816,8 +824,39 @@ impl Route {
                     }
                     .into());
                 }
+                // The policy promotes the capable tier out of the lane it is given, so that
+                // lane must be the same narrowed view the dispatcher will use. Handing it the
+                // un-narrowed models let a promotion install a capable target that had already
+                // been excluded for this request: the precheck above judges only the ids the
+                // routing decision produced, and a spillover introduces a new one after it.
+                // Narrowing first makes the promotion choose among targets that can serve.
+                let admitted = Arc::new((*lane.models).clone().retaining_targets(admit));
+                // A lane that declared only one category is malformed, and the policy is the
+                // component that reports it, so that case must still reach the policy. A lane
+                // that declared both but has a category left empty *only after narrowing* is a
+                // different fact: the gate removed every member this request could use, so the
+                // policy has no tier to cross between and no spillover can exist. Telling the
+                // two apart keeps a malformed lane loud instead of silently routing as if
+                // nothing were wrong.
+                let both_declared = !lane
+                    .models
+                    .models_for(&switchyard_protocol::Category::Efficient)
+                    .is_empty()
+                    && !lane
+                        .models
+                        .models_for(&switchyard_protocol::Category::Capable)
+                        .is_empty();
+                let both_survived = !admitted
+                    .models_for(&switchyard_protocol::Category::Efficient)
+                    .is_empty()
+                    && !admitted
+                        .models_for(&switchyard_protocol::Category::Capable)
+                        .is_empty();
+                if both_declared && !both_survived {
+                    return Ok(false);
+                }
                 policy
-                    .apply(outcome, &lane.models, signals)
+                    .apply(outcome, &admitted, signals)
                     .map_err(Into::into)
             }
             None => Ok(false),
@@ -884,7 +923,10 @@ impl Route {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use switchyard_protocol::{InfraSignals, Message, ModelInfraSignals, PoolLoad, Role};
+    use switchyard_protocol::{
+        ContentBlock, ImageSource, InfraSignals, MediaSource, Message, ModelInfraSignals, PoolLoad,
+        Role, text_request,
+    };
 
     use super::*;
     use crate::{Runner, require_target_labels};
@@ -1042,6 +1084,95 @@ mod tests {
         assert_eq!(
             approved.selected_model_id().expect("model"),
             "approved_fast"
+        );
+    }
+
+    /// A target absent from the capability map is judged as having declared nothing.
+    ///
+    /// This is the shape `[decision_targets]` produces: it has no capability fields, so its
+    /// judges never enter the map. The three states are pinned together because the useful
+    /// content is the comparison between them — an absent entry must answer exactly as an
+    /// entry that declared nothing, and differently from one that promised the medium.
+    ///
+    /// The video case is the one that was wrong. Admitting absent entries made a target
+    /// nothing was known about accept video, which a target that had declared nothing already
+    /// refused: the less a deployment said about a target, the more it was allowed to receive.
+    #[test]
+    fn an_absent_capability_entry_answers_as_a_declared_nothing() {
+        let capabilities: HashMap<ModelId, ModelCapabilities> = HashMap::new();
+        let mut video_request = Request {
+            llm_request: text_request(None, "describe this clip"),
+            ..Request::default()
+        };
+        video_request.llm_request.messages = vec![Message::new(
+            Role::User,
+            vec![ContentBlock::Video {
+                source: MediaSource::Url {
+                    url: "https://example.test/clip.mp4".into(),
+                    media_type: None,
+                },
+            }],
+        )];
+        let admit = Route::admits(&video_request, &capabilities);
+        let absent = "judge".into();
+        // A judge is absent from the map by construction; an entry that declared nothing is
+        // the other half of the comparison.
+        let declared_nothing: HashMap<ModelId, ModelCapabilities> =
+            [(absent.clone(), ModelCapabilities::default())].into();
+        let admit_declared_nothing = Route::admits(&video_request, &declared_nothing);
+        assert_eq!(
+            admit(&absent),
+            admit_declared_nothing(&absent),
+            "an absent entry and a declared-nothing entry must answer alike"
+        );
+        assert!(
+            !admit(&absent),
+            "an undeclared target must not accept video: absence states nothing, and a medium \
+             nobody declared capable is refused"
+        );
+
+        // The positive control, without which a predicate that refused video outright would
+        // satisfy the assertions above: a target that DID declare video must be admitted, so the
+        // refusal is shown to be about the declaration rather than about the medium.
+        let declared_video: HashMap<ModelId, ModelCapabilities> = [(
+            absent.clone(),
+            ModelCapabilities {
+                video: Some(true),
+                ..Default::default()
+            },
+        )]
+        .into();
+        assert!(
+            Route::admits(&video_request, &declared_video)(&absent),
+            "a target that declared video must admit a video request"
+        );
+
+        // The same absence must still admit text and images, or the judge and the legacy
+        // text-only lanes would stop serving the requests they have always served.
+        let mut image_request = Request {
+            llm_request: text_request(None, "describe this screenshot"),
+            ..Request::default()
+        };
+        image_request.llm_request.messages = vec![Message::new(
+            Role::User,
+            vec![ContentBlock::Image {
+                source: ImageSource::Base64 {
+                    media_type: Some("image/png".into()),
+                    data: "iVBORw0KGgo=".into(),
+                },
+            }],
+        )];
+        assert!(
+            Route::admits(&image_request, &capabilities)(&absent),
+            "an absent entry states nothing about images, so an image request is permitted"
+        );
+        let text = Request {
+            llm_request: text_request(None, "hello"),
+            ..Request::default()
+        };
+        assert!(
+            Route::admits(&text, &capabilities)(&absent),
+            "an absent entry must still admit text"
         );
     }
 }

@@ -1114,7 +1114,7 @@ mod tests {
             }],
         )];
         let admit = Route::admits(&video_request, &capabilities);
-        let absent = "judge".into();
+        let absent = ModelId::from("judge");
         // A judge is absent from the map by construction; an entry that declared nothing is
         // the other half of the comparison.
         let declared_nothing: HashMap<ModelId, ModelCapabilities> =

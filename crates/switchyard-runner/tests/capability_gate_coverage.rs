@@ -300,19 +300,21 @@ classify_trigger = "every_request"
     let runner = Runner::from_toml(&source).expect("route loads");
     let route = runner.route("chat").expect("route");
 
-    // `fail_open` defaults to true, so a judge that cannot be consulted yields the capable
-    // tier rather than an error. The guarantee under test is therefore narrow and exact: the
-    // image is never placed in the judge's request. Asserting the call fails would pin
-    // fail-open behaviour instead, which is a different promise.
     let outcome = route.decide(image_request()).await;
-    // `RoutingOutcome` deliberately carries no `Debug`, so the failure is reported by its own
-    // rendered error rather than by a `{:?}` of the whole value.
-    if let Err(error) = &outcome {
-        panic!("a filtered judge fails open to the capable tier, which can read the image: {error}");
-    }
+    // `fail_open` recovers from a judge that was *called and failed*; it does not cover a
+    // judge lane with no candidate left. The judge probe refuses an empty category before any
+    // fail-open path is reachable, so the filtered lane fails closed. That is the correct
+    // direction for this gate: falling back to the capable tier would serve the request, but
+    // the routing promise is that the request is judged before it is routed, and a routing
+    // decision made without consulting anyone is not one this route can claim.
+    assert!(
+        outcome.is_err(),
+        "a judge lane with no target able to read the request must fail closed, not route \
+         on an unjudged request"
+    );
     let called = models_called(&server).await;
     assert!(
-        !called.iter().any(|model| model == "vendor/blind-judge"),
+        called.iter().all(|model| model != "vendor/blind-judge"),
         "the routing path must not reach a judge declared unable to accept the request; \
          observed upstream calls: {called:?}"
     );
